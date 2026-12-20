@@ -35,7 +35,7 @@ from chat_store import ChatStore, new_chat as new_blank_chat
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 MODEL = os.environ.get("OLLAMA_MODEL", "ornith-1.5:9b")
-NUM_CTX = int(os.environ.get("VOICE_ASSISTANT_NUM_CTX", "4096"))
+NUM_CTX = int(os.environ.get("VOICE_ASSISTANT_NUM_CTX", "16384"))
 PORT = int(os.environ.get("VOICE_ASSISTANT_PORT", "8765"))
 THINK = os.environ.get("VOICE_ASSISTANT_THINK", "1").lower() in ("1", "true", "yes", "on")
 # ---------------------------------------------------------- веб-поиск (MCP)
