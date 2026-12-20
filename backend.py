@@ -146,7 +146,17 @@ FRAME_MS = 30
 FRAME_BYTES = SAMPLE_RATE * 2 * FRAME_MS // 1000  # 960 байт = 30 мс s16le моно
 SILENCE_SEC = float(os.environ.get("VOICE_ASSISTANT_VAD_SILENCE", "2.0"))
 SILENCE_FRAMES = max(1, int(round(SILENCE_SEC * 1000 / FRAME_MS)))
+# Короткая пауза только для короткой фразы-активатора «Орнит»: интерфейс
+# переключается в «Слушаю вопрос…» быстро, не дожидаясь 2 секунд.
+WAKE_WORD_SILENCE_SEC = float(os.environ.get("VOICE_ASSISTANT_WAKE_WORD_SILENCE", "0.65"))
+WAKE_WORD_SILENCE_FRAMES = max(1, int(round(WAKE_WORD_SILENCE_SEC * 1000 / FRAME_MS)))
+SHORT_SPEECH_FRAMES = max(1, int(round(0.8 * 1000 / FRAME_MS)))
+# Столько кадров подряд громче порога продолжения считаем возобновлением речи;
+# одиночные щелчки/всплески фонового шума не сбрасывают отсчёт тишины.
+SPEECH_CONFIRM_FRAMES = 3
+SPEECH_CONTINUE_FRAMES = 4
 WAKE_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_WAKE_TIMEOUT", "10"))
+DEBUG_AUDIO = os.environ.get("VOICE_ASSISTANT_DEBUG_AUDIO", "0").lower() in ("1", "true", "yes", "on")
 WAKE_TIMEOUT_FRAMES = max(1, int(round(WAKE_TIMEOUT * 1000 / FRAME_MS)))
 MAX_UTT_BYTES = SAMPLE_RATE * 2 * 60          # максимум 60 с на фразу
 MAX_MANUAL_BYTES = SAMPLE_RATE * 2 * 60       # максимум 60 с ручной записи
@@ -804,6 +814,7 @@ class AudioListener:
         self._wake_speech = False
         self._wake_speech_run = 0
         self._wake_silence = 0
+        self._wake_cont_run = 0
         self._wake_elapsed_frames = 0
 
         # VAD в режиме ожидания
@@ -816,6 +827,8 @@ class AudioListener:
         self._collecting = False
         self._utt = bytearray()
         self._speech_run = 0
+        self._speech_frames = 0
+        self._cont_run = 0
         self._silence = 0
 
         self._reader = threading.Thread(target=self._reader_loop, name="audio-reader", daemon=True)
@@ -831,6 +844,7 @@ class AudioListener:
             self._wake_speech = False
             self._wake_speech_run = 0
             self._wake_silence = 0
+            self._wake_cont_run = 0
             self._wake_elapsed_frames = 0
 
     def take_recording(self) -> bytes:
@@ -920,14 +934,35 @@ class AudioListener:
             except Exception:
                 pass
 
+    def _entry_threshold(self) -> float:
+        return max(self._noise * 3.0, 500.0)
+
     def _continue_threshold(self) -> float:
-        return max(self._noise * 1.8, 180.0)
+        return max(self._noise * 1.8 + 60.0, 240.0)
+
+    def _dbg(self, msg: str):
+        if DEBUG_AUDIO:
+            print(f"[audio {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+    def stats(self) -> dict:
+        with self._rec_lock:
+            return {
+                "noise": round(self._noise, 1),
+                "threshold": round(self._thr, 1),
+                "threshold_continue": round(self._thr_continue, 1),
+                "collecting": bool(self._collecting),
+                "silence_s": round(self._silence * FRAME_MS / 1000.0, 2),
+                "wake_speech": bool(self._wake_speech),
+                "wake_mode": self._rec_kind,
+            }
 
     def _reset_vad(self):
         self._pre.clear()
         self._collecting = False
         self._utt = bytearray()
         self._speech_run = 0
+        self._speech_frames = 0
+        self._cont_run = 0
         self._silence = 0
 
     def _process_frame(self, frame: bytes):
@@ -961,8 +996,9 @@ class AudioListener:
                 vals = sorted(self._init_vals) or [150.0]
                 median = vals[len(vals) // 2]
                 self._noise = max(30.0, min(2500.0, median))
-                self._thr = max(self._noise * 3.0, 400.0)
+                self._thr = self._entry_threshold()
                 self._thr_continue = self._continue_threshold()
+                self._dbg(f"calibrated noise={self._noise:.0f} thr={self._thr:.0f} cont={self._thr_continue:.0f}")
             return
         thr = self._thr
         if not self._collecting:
@@ -977,30 +1013,53 @@ class AudioListener:
                 else:
                     self._noise = self._noise * 0.97 + rms * 0.03
                 self._noise = max(30.0, min(3000.0, self._noise))
-                self._thr = max(self._noise * 3.0, 400.0)
+                self._thr = self._entry_threshold()
                 self._thr_continue = self._continue_threshold()
-            if self._speech_run >= 2:
+            if self._speech_run >= SPEECH_CONFIRM_FRAMES:
                 self._collecting = True
                 self._utt = bytearray()
                 for f in self._pre:
                     self._utt.extend(f)
                 self._pre.clear()
                 self._speech_run = 0
+                self._speech_frames = 0
+                self._cont_run = 0
                 self._silence = 0
+                self._dbg(
+                    f"idle speech start rms={rms:.0f} noise={self._noise:.0f} "
+                    f"thr={self._thr:.0f} cont={self._thr_continue:.0f}"
+                )
             return
         self._utt.extend(frame)
         # Продолжение речи считаем по более низкому порогу (гистерезис): тихие
-        # окончания слов и короткие паузы не должны обрывать фразу.
+        # окончания слов и короткие паузы не должны обрывать фразу. Сбросить
+        # отсчёт тишины может только достаточно длинный участок речи, а не
+        # одиночный всплеск фонового шума.
         if rms > self._thr_continue:
-            self._silence = 0
+            self._cont_run += 1
+            self._speech_frames += 1
         else:
+            self._cont_run = 0
+        if self._cont_run >= SPEECH_CONTINUE_FRAMES:
+            self._silence = 0
+        elif rms <= self._thr_continue:
             self._silence += 1
-        if self._silence >= SILENCE_FRAMES or len(self._utt) >= MAX_UTT_BYTES:
+        short = self._speech_frames <= SHORT_SPEECH_FRAMES
+        need = WAKE_WORD_SILENCE_FRAMES if short else SILENCE_FRAMES
+        if self._silence >= need or len(self._utt) >= MAX_UTT_BYTES:
             utt = bytes(self._utt)
+            dur = len(utt) / (SAMPLE_RATE * 2)
+            reason = "max" if self._silence < need else ("short" if short else "silence")
             self._collecting = False
             self._utt = bytearray()
             self._silence = 0
+            self._cont_run = 0
+            self._speech_frames = 0
             self._pre.clear()
+            self._dbg(
+                f"idle utterance done dur={dur:.2f}s reason={reason} "
+                f"noise={self._noise:.0f} thr={self._thr:.0f} cont={self._thr_continue:.0f}"
+            )
             if len(utt) >= MIN_UTT_BYTES:
                 self.controller.on_idle_utterance(utt)
 
@@ -1019,9 +1078,14 @@ class AudioListener:
                     self._wake_speech_run += 1
                 else:
                     self._wake_speech_run = 0
-                if self._wake_speech_run >= 2:
+                if self._wake_speech_run >= SPEECH_CONFIRM_FRAMES:
                     self._wake_speech = True
                     self._wake_silence = 0
+                    self._wake_cont_run = 0
+                    self._dbg(
+                        f"wake speech start rms={rms:.0f} noise={self._noise:.0f} "
+                        f"thr={self._thr:.0f} cont={self._thr_continue:.0f}"
+                    )
                 elif self._wake_elapsed_frames >= WAKE_TIMEOUT_FRAMES:
                     timed_out = True
                     self._rec_kind = None
@@ -1030,16 +1094,25 @@ class AudioListener:
                 # После начала речи используем низкий порог продолжения,
                 # чтобы тихие слоги и паузы не обрезали вопрос.
                 if rms > self._thr_continue:
-                    self._wake_silence = 0
+                    self._wake_cont_run += 1
                 else:
+                    self._wake_cont_run = 0
+                if self._wake_cont_run >= SPEECH_CONTINUE_FRAMES:
+                    self._wake_silence = 0
+                elif rms <= self._thr_continue:
                     self._wake_silence += 1
                 if self._wake_silence >= SILENCE_FRAMES or len(self._rec_buf) >= MAX_UTT_BYTES:
                     finished = bytes(self._rec_buf)
                     self._rec_kind = None
                     self._rec_buf.clear()
         if timed_out:
+            self._dbg("wake timeout (no speech)")
             self.controller.on_wake_timeout()
         elif finished is not None:
+            self._dbg(
+                f"wake utterance done dur={len(finished)/(SAMPLE_RATE*2):.2f}s "
+                f"noise={self._noise:.0f} thr={self._thr:.0f} cont={self._thr_continue:.0f}"
+            )
             self.controller.on_wake_utterance_done(finished)
 
 
@@ -1974,6 +2047,10 @@ class _HookHandler(BaseHTTPRequestHandler):
                     "allowed_folders": list(c._extra_roots),
                 }
             state["speaking"] = c.speaker.is_speaking()
+            try:
+                state["audio"] = c.listener.stats()
+            except Exception:
+                state["audio"] = None
             self._send(200, state)
         elif self.path == "/api/chats" and c is not None:
             with c.lock:
