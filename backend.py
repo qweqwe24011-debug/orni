@@ -334,17 +334,175 @@ def split_sentences(buffer: str, final: bool = False) -> tuple[list[str], str]:
     return out, buf
 
 
+def _plural_word(number: str, one: str, few: str, many: str) -> str:
+    """Русская форма слова после числа: 1 процент, 2 процента, 5 процентов."""
+    try:
+        num = number.replace(",", ".")
+        if "." in num:
+            return few
+        n = abs(int(num)) % 100
+        if 11 <= n <= 14:
+            return many
+        n %= 10
+        if n == 1:
+            return one
+        if 2 <= n <= 4:
+            return few
+    except Exception:
+        pass
+    return many
+
+
+def _percent_word(number: str) -> str:
+    return _plural_word(number, "процент", "процента", "процентов")
+
+
+def _fix_unit_plurals(t: str) -> str:
+    forms = (
+        ("долларов США", "доллар США", "доллара США"),
+        ("долларов", "доллар", "доллара"),
+        ("рублей", "рубль", "рубля"),
+        ("фунтов", "фунт", "фунта"),
+        ("иен", "иена", "иены"),
+        ("градусов Цельсия", "градус Цельсия", "градуса Цельсия"),
+        ("градусов Фаренгейта", "градус Фаренгейта", "градуса Фаренгейта"),
+        ("градусов", "градус", "градуса"),
+        ("метров в секунду", "метр в секунду", "метра в секунду"),
+        ("километров в час", "километр в час", "километра в час"),
+    )
+    for many, one, few in forms:
+        t = re.sub(
+            r"(\d+(?:[.,]\d+)?)\s+" + re.escape(many) + r"\b",
+            lambda m, one=one, few=few, many=many: (
+                f"{m.group(1)} {_plural_word(m.group(1), one, few, many)}"
+            ),
+            t,
+        )
+    return t
+
+
 def clean_for_speech(text: str) -> str:
-    t = re.sub(r"```.*?```", " ", text, flags=re.S)
+    """Подготовить текст ответа к озвучке: убрать разметку/эмодзи и заменить
+    спецсимволы (математика, валюты, проценты, градусы и т.п.) русскими словами,
+    чтобы Piper не читал «звёздочку», «косую черту» или «собаку»."""
+    t = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    # код, ссылки, картинки, HTML
+    t = re.sub(r"```.*?```", " ", t, flags=re.S)
     t = re.sub(r"`([^`]*)`", r"\1", t)
     t = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", t)
     t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
-    t = re.sub(r"(\*\*|__|~~|\*|_)", "", t)
+    t = re.sub(r"</?[A-Za-z][^>]*>", " ", t)
+    t = (
+        t.replace("&nbsp;", " ").replace("&amp;", " и ")
+        .replace("&lt;", " меньше ").replace("&gt;", " больше ")
+        .replace("&quot;", " ")
+    )
+    t = re.sub(r"(?:https?://|ftp://|www\.)\S+", " ", t, flags=re.I)
+    t = re.sub(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b", " ", t)
+    # markdown-разметка строк
     t = re.sub(r"^\s{0,3}#{1,6}\s*", "", t, flags=re.M)
-    t = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s+", "", t, flags=re.M)
-    t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", " ", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    if not re.search(r"[A-Za-zА-Яа-яЁё0-9]", t):
+    t = re.sub(r"^\s{0,3}>\s?", "", t, flags=re.M)
+    t = re.sub(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{0,}:?\s*$", " ", t, flags=re.M)
+    t = re.sub(r"^\s*(?:[-*+•●▪◦]|\d+[.)])\s+", "", t, flags=re.M)
+    t = re.sub(r"^\s*([-*_]\s*){3,}$", " ", t, flags=re.M)
+    t = t.replace("|", " ")
+    # пробелы и невидимые символы
+    t = t.replace("\u00a0", " ").replace("\u202f", " ").replace("\u2009", " ")
+    t = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]", "", t)
+    # дроби и степени
+    for a, b in (("½", " одна вторая "), ("¼", " одна четвёртая "), ("¾", " три четвёртых ")):
+        t = t.replace(a, b)
+    t = t.replace("²", " в квадрате ").replace("³", " в кубе ")
+    # проценты
+    t = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", lambda m: f"{m.group(1)} {_percent_word(m.group(1))}", t)
+    # диапазоны времени и чисел: 12:30–13:45, 100–200 -> от 100 до 200
+    t = re.sub(
+        r"(?<!\d)(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})(?!\d)",
+        r"с \1 до \2", t,
+    )
+    t = re.sub(
+        r"(?<![\d.,:])(\d+(?:[.,]\d+)?)\s*(?:–\s*|—(?=\d))(?=\d)(\d+(?:[.,]\d+)?)",
+        r"от \1 до \2", t,
+    )
+    # единицы и валюты
+    t = re.sub(r"°\s*[CС]", " градусов Цельсия ", t)
+    t = re.sub(r"°\s*F", " градусов Фаренгейта ", t)
+    t = t.replace("°", " градусов ")
+    t = re.sub(r"\$\s*(\d+(?:[.,]\d+)?)", r"\1 долларов", t)
+    t = re.sub(r"€\s*(\d+(?:[.,]\d+)?)", r"\1 евро", t)
+    t = re.sub(r"₽\s*(\d+(?:[.,]\d+)?)", r"\1 рублей", t)
+    t = re.sub(r"£\s*(\d+(?:[.,]\d+)?)", r"\1 фунтов", t)
+    t = re.sub(r"¥\s*(\d+(?:[.,]\d+)?)", r"\1 иен", t)
+    for sym, word in (
+        ("$", " долларов "), ("€", " евро "), ("₽", " рублей "),
+        ("£", " фунтов "), ("¥", " иен "),
+    ):
+        t = t.replace(sym, word)
+    for code, word in (
+        ("USD", " долларов США "), ("RUB", " рублей "), ("EUR", " евро "),
+        ("GBP", " фунтов "), ("CNY", " юаней "),
+    ):
+        t = t.replace(code, word)
+    t = re.sub(r"\bруб(?:\.|(?=\s|$|\d))", " рублей ", t)
+    t = re.sub(r"\bт\.\s*е\.?", " то есть ", t, flags=re.I)
+    t = re.sub(r"\bт\.\s*к\.?", " так как ", t, flags=re.I)
+    t = re.sub(r"\bт\.\s*д\.?", " и так далее ", t, flags=re.I)
+    t = re.sub(r"\bт\.\s*п\.?", " и тому подобное ", t, flags=re.I)
+    t = re.sub(r"мм\s+рт\.?\s*ст\.?", " миллиметров ртутного столба ", t, flags=re.I)
+    t = t.replace("№", " номер ")
+    t = re.sub(r"#\s*(?=\d)", " номер ", t)
+    t = t.replace("#", " ")
+    t = t.replace("&", " и ").replace("@", " ")
+    # единицы скорости/частоты
+    t = re.sub(r"км\s*/\s*ч", " километров в час ", t, flags=re.I)
+    t = re.sub(r"м\s*/\s*с", " метров в секунду ", t, flags=re.I)
+    # математика
+    t = re.sub(r"(?<=\d)\s*[×*·]\s*(?=\d)", " умножить на ", t)
+    t = t.replace("×", " умножить на ").replace("·", " ")
+    t = re.sub(r"(?<=\d)\s*[/÷]\s*(?=\d)", " разделить на ", t)
+    t = t.replace("÷", " разделить на ")
+    t = re.sub(r"(?<=\d)\s*\^\s*(?=\d)", " в степени ", t)
+    t = re.sub(r"(?<=\d)\s*\+\s*(?=\d)", " плюс ", t)
+    t = t.replace("+", " плюс ")
+    t = re.sub(r"(?<=\d)\s*=\s*(?=\d)", " равно ", t)
+    t = t.replace("=", " равно ")
+    t = t.replace("−", " минус ")
+    t = re.sub(r"(?<=\d)\s*[-–—]\s*(?=\d)", " минус ", t)
+    t = re.sub(r"(?<![\w])-(?=\d)", " минус ", t)
+    for sym, word in (
+        ("±", " плюс-минус "), ("≈", " примерно "), ("≠", " не равно "),
+        ("≤", " меньше или равно "), ("≥", " больше или равно "),
+        ("√", " корень из "), ("∞", " бесконечность "), ("π", " пи "),
+        ("→", " "), ("←", " "), ("↑", " "), ("↓", " "), ("↔", " "),
+        ("⇒", " "), ("⇐", " "), ("⇔", " "),
+    ):
+        t = t.replace(sym, word)
+    t = t.replace("~", " примерно ").replace("^", " ")
+    t = re.sub(r"\s*<\s*", " меньше ", t).replace("<", " меньше ")
+    t = re.sub(r"\s*>\s*", " больше ", t).replace(">", " больше ")
+    t = t.replace("/", " ").replace("\\", " ")
+    # оставшиеся тире — пауза
+    t = re.sub(r"\s*[–—]\s*", ", ", t)
+    # markdown-выделение и подчёркивания
+    t = re.sub(r"(\*\*|__|~~|\*|_)", " ", t)
+    # только буквы, цифры и безопасная пунктуация
+    keep_punct = ".,!?;:…-()«»\"'"
+    out = []
+    for ch in t:
+        if ch.isalnum() or ch.isspace():
+            out.append(ch)
+        elif ch in keep_punct:
+            out.append(ch)
+        else:
+            out.append(" ")
+    t = "".join(out)
+    t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"\s+([.,!?;:…])", r"\1", t)
+    t = re.sub(r",\s*,+", ",", t)
+    t = re.sub(r",\s*([.!?;:…])", r"\1", t)
+    t = _fix_unit_plurals(t)
+    t = t.strip(" ,;:")
+    if not any(ch.isalnum() for ch in t):
         return ""
     return t
 
@@ -921,12 +1079,7 @@ class VoiceAssistantController:
 
     def _persist_active_locked(self):
         """Сохранить текущий диалог в хранилище (вызывать под self.lock)."""
-        msgs = []
-        for m in self.messages:
-            item = {"role": m["role"], "content": m["content"]}
-            if m.get("sources"):
-                item["sources"] = copy.deepcopy(m["sources"])
-            msgs.append(item)
+        msgs = [{"role": m["role"], "content": m["content"]} for m in self.messages]
         if not msgs:
             self.store.delete(self.chat_id)
             blank = new_blank_chat()
@@ -1309,8 +1462,8 @@ class VoiceAssistantController:
             return "Ollama недоступна. Проверьте, что служба ollama запущена."
         return f"Ошибка запроса к Ollama: {exc}"
 
-    def _web_lookup(self, query: str, cancel_event: threading.Event) -> tuple[str, list[dict]]:
-        """Веб-поиск через web-search-plus-mcp: (контекст для модели, источники)."""
+    def _web_lookup(self, query: str, cancel_event: threading.Event) -> str:
+        """Веб-поиск через web-search-plus-mcp: контекст для модели."""
         res = web_tool.search(
             query,
             count=WEB_SEARCH_COUNT,
@@ -1319,12 +1472,7 @@ class VoiceAssistantController:
         )
         results = res.get("results") or []
         if not results:
-            return "", []
-        sources = [
-            {"title": r.get("title") or r.get("url") or "", "url": r.get("url") or ""}
-            for r in results
-            if r.get("url")
-        ]
+            return ""
         pages: list[dict] = []
         if WEB_EXTRACT_COUNT > 0:
             try:
@@ -1341,8 +1489,8 @@ class VoiceAssistantController:
         lines = [
             f"Актуальные результаты веб-поиска (получены {now}) по запросу: «{query[:300]}».",
             "Опирайся на них, отвечая на последний вопрос пользователя. Не выдумывай факты и ссылки; "
-            "не пиши URL и списки источников в тексте ответа — источники показываются пользователю "
-            "отдельно. Если в результатах нет ответа, честно скажи об этом. Будь краток.",
+            "не пиши URL и списки источников в тексте ответа. Если в результатах нет ответа, "
+            "честно скажи об этом. Будь краток.",
             "",
         ]
         budget = WEB_CONTEXT_CHARS
@@ -1369,7 +1517,7 @@ class VoiceAssistantController:
                 content = content[:limit].rstrip() + "…"
             lines.append(f"Страница {page.get('url') or ''}:\n{content}\n")
             budget -= len(content)
-        return "\n".join(lines).strip(), sources
+        return "\n".join(lines).strip()
 
     def _stream_answer(
         self,
@@ -1383,15 +1531,13 @@ class VoiceAssistantController:
         final = None
         err = None
         started = False
-        sources: list[dict] = []
         web_context = ""
         if web_query:
             try:
-                web_context, sources = self._web_lookup(web_query, cancel_event)
+                web_context = self._web_lookup(web_query, cancel_event)
             except web_tool.WebSearchCancelled:
-                sources = []
+                pass
             except Exception as e:
-                sources = []
                 if not cancel_event.is_set():
                     self.emit("notice", f"Веб-поиск не сработал: {e}")
             if cancel_event.is_set():
@@ -1474,14 +1620,10 @@ class VoiceAssistantController:
                 return  # запрос заменён новым вопросом или сброшен
             self._resp = None
             if answer.strip():
-                assistant_msg = {"role": "assistant", "content": answer}
-                if sources:
-                    assistant_msg["sources"] = copy.deepcopy(sources)
-                self.messages.append(assistant_msg)
+                self.messages.append({"role": "assistant", "content": answer})
             else:
                 if self.messages and self.messages[-1].get("role") == "user":
                     self.messages.pop()
-                sources = []
             if final is not None:
                 pe = int(final.get("prompt_eval_count") or 0)
                 ec = int(final.get("eval_count") or 0)
@@ -1514,7 +1656,6 @@ class VoiceAssistantController:
         self.emit("answer_done", {
             "text": answer,
             "thinking": thinking,
-            "sources": sources,
             "stopped": stopped,
             "context_used": ctx_used,
             "context_max": NUM_CTX,

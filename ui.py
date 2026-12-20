@@ -516,10 +516,6 @@ class MarkdownRenderer:
         tag("bullet", foreground=ACCENT, weight=Pango.Weight.BOLD)
         tag("gap", size_points=5.0)
         tag("muted", foreground="#74809a", size_points=11.5)
-        tag("src_title", foreground="#8cc4ff", weight=Pango.Weight.BOLD, size_points=8.4,
-            pixels_above=6, pixels_below=2)
-        tag("src_item", foreground="#aab4c8", size_points=10.2)
-        tag("src_url", foreground="#6c7890", size_points=9.2, pixels_below=3)
         tag("cursor", foreground=ACCENT, weight=Pango.Weight.BOLD, size_points=12.0)
         tag("placeholder_title", foreground="#b4bdd0", weight=Pango.Weight.BOLD, size_points=13.0)
         tag("error_title", foreground="#ff7b72", weight=Pango.Weight.BOLD, size_points=10.0,
@@ -812,19 +808,7 @@ class AnswerView:
     def clear_all(self):
         self.show_placeholder()
 
-    def _render_sources(self, sources: list | None):
-        items = [s for s in (sources or []) if isinstance(s, dict) and s.get("url")]
-        if not items:
-            return
-        md = self.md
-        md._insert("ИСТОЧНИКИ\n", "src_title")
-        for i, src in enumerate(items[:8], 1):
-            title = " ".join(str(src.get("title") or "").split()) or str(src["url"])
-            url = str(src.get("url") or "")
-            md._insert(f"{i}. {title}\n", "src_item")
-            md._insert(f"{url}\n", "src_url")
-
-    def _insert_turn(self, user: str, assistant: str | None, sources: list | None = None):
+    def _insert_turn(self, user: str, assistant: str | None):
         md = self.md
         if not self.has_content:
             md.clear()
@@ -836,7 +820,6 @@ class AnswerView:
         md._insert("ОТВЕТ\n", "role")
         if assistant:
             md.render(assistant)
-            self._render_sources(sources)
         else:
             md._insert("…\n", "muted")
 
@@ -860,7 +843,7 @@ class AnswerView:
                     any_turn = True
                 pending_user = content
             elif role == "assistant":
-                self._insert_turn(pending_user or "", content, m.get("sources"))
+                self._insert_turn(pending_user or "", content)
                 pending_user = None
                 any_turn = True
         if pending_user is not None:
@@ -1006,8 +989,6 @@ class AnswerView:
             self._finish_stream()
             if payload.get("stopped") and not text.strip():
                 self.md._insert("Ответ остановлен.\n", "muted")
-            elif payload.get("sources"):
-                self._render_sources(payload.get("sources"))
         self._scroll_to_bottom()
 
     def show_error(self, message: str):
