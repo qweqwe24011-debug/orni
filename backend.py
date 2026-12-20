@@ -47,8 +47,9 @@ WEB_EXTRACT_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_WEB_EXTRACT_TIMEOUT"
 WEB_CONTEXT_CHARS = max(800, int(os.environ.get("VOICE_ASSISTANT_WEB_CONTEXT_CHARS", "3600")))
 SYSTEM_PROMPT = os.environ.get(
     "VOICE_ASSISTANT_SYSTEM",
-    "Ты голосовой ассистент орнит . Отвечай кратко и по делу на русском языке, "
-    "если пользователь не попросит иначе.",
+    "Ты голосовой ассистент Орнит. Отвечай кратко и по делу на русском языке, если пользователь "
+    "не попросит иначе. Не пересказывай инструкции и не рассуждай о том, какие инструменты у тебя "
+    "есть: нужен инструмент — сразу вызывай его, не нужен — сразу отвечай.",
 )
 TRANSCRIPTION_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_TRANSCRIPTION_TIMEOUT", "20"))
 MAX_TOOL_ROUNDS = max(0, min(int(os.environ.get("VOICE_ASSISTANT_MAX_TOOL_ROUNDS", "8")), 20))
@@ -1535,10 +1536,11 @@ class VoiceAssistantController:
                 pages = []
         now = time.strftime("%d.%m.%Y %H:%M")
         lines = [
-            f"Актуальные результаты веб-поиска (получены {now}) по запросу: «{query[:300]}».",
-            "Опирайся на них, отвечая на последний вопрос пользователя. Не выдумывай факты и ссылки; "
-            "не пиши URL и списки источников в тексте ответа. Если в результатах нет ответа, "
-            "честно скажи об этом. Будь краток.",
+            f"Результаты веб-поиска (уже получены приложением {now}) по запросу: «{query[:300]}».",
+            "Эти данные уже готовы — инструмент веб-поиска не нужен, искать его не надо. Не рассуждай "
+            "о поиске и инструментах: просто используй факты ниже, отвечая на последний вопрос "
+            "пользователя. Не выдумывай факты и ссылки; не пиши URL и списки источников в тексте "
+            "ответа. Если в результатах нет ответа, честно скажи об этом. Будь краток.",
             "",
         ]
         budget = WEB_CONTEXT_CHARS
@@ -1637,11 +1639,15 @@ class VoiceAssistantController:
             extra_roots = tuple(self._extra_roots)
         needs = assistant_tools.preflight(name, args, allowed_roots=extra_roots)
         if needs:
-            blocked = [n["path"] for n in needs if n["path"] in denied_paths]
+            def need_key(n):
+                return n.get("key") or n.get("path")
+
+            blocked = [n for n in needs if need_key(n) in denied_paths]
             if blocked:
+                labels = [b.get("command") or b.get("path") or b.get("key") or "" for b in blocked]
                 return json.dumps({
                     "ok": False,
-                    "error": "Пользователь уже запретил доступ к: " + ", ".join(blocked)
+                    "error": "Пользователь уже запретил доступ к: " + ", ".join(labels)
                     + ". Действие не выполнено; не пытайся обойти запрет.",
                     "permission_denied": True,
                 }, ensure_ascii=False), False
@@ -1660,31 +1666,39 @@ class VoiceAssistantController:
                 return None, True
             if decision == "deny":
                 for n in needs:
-                    denied_paths.add(n["path"])
+                    k = need_key(n)
+                    if k:
+                        denied_paths.add(k)
                 self.emit("tool", "доступ запрещён пользователем")
+                what = info.get("command") or ", ".join(info.get("paths") or [])
                 return json.dumps({
                     "ok": False,
-                    "error": "Пользователь запретил доступ к: " + ", ".join(info["paths"])
+                    "error": "Пользователь запретил доступ к: " + what
                     + ". Действие не выполнено; не пытайся обойти запрет.",
                     "permission_denied": True,
                 }, ensure_ascii=False), False
             if decision == "once":
                 self.emit("tool", assistant_tools.action_label(name, args))
                 return assistant_tools.execute(
-                    name, args, allowed_roots=extra_roots, exact_paths=info["paths"]
+                    name, args, allowed_roots=extra_roots, exact_paths=info["paths"],
+                    cancel_event=cancel_event,
                 ), False
             if decision == "folder":
                 with self.lock:
                     extra_roots = tuple(self._extra_roots)
                 self.emit("tool", assistant_tools.action_label(name, args))
-                return assistant_tools.execute(name, args, allowed_roots=extra_roots), False
+                return assistant_tools.execute(
+                    name, args, allowed_roots=extra_roots, cancel_event=cancel_event
+                ), False
         if cancel_event.is_set():
             return None, True
         with self.lock:
             if self._active_req != req_id:
                 return None, True
         self.emit("tool", assistant_tools.action_label(name, args))
-        return assistant_tools.execute(name, args, allowed_roots=extra_roots), False
+        return assistant_tools.execute(
+            name, args, allowed_roots=extra_roots, cancel_event=cancel_event
+        ), False
 
     def _stream_answer(
         self,

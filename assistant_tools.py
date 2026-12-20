@@ -3,6 +3,7 @@
 
 * основная рабочая папка (по умолчанию ~/ornit-workspace) — свободный доступ;
 * другие папки и файлы — только с разрешения пользователя (запрос в интерфейсе);
+* запуск Python-скриптов/кода и команд терминала — только после подтверждения пользователя;
 * время компьютера;
 * активное окно пользователя (COSMIC Wayland: zcosmic_toplevel_info_v1 через
   маленький C-помощник helpers/active_window.c).
@@ -14,10 +15,15 @@ from __future__ import annotations
 
 import datetime as _dt
 import errno
+import hashlib
 import json
 import os
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 
@@ -33,6 +39,18 @@ MAX_READ_CHARS_LIMIT = 40000
 MAX_WRITE_CHARS = 300000
 MAX_LIST_ENTRIES = 250
 MAX_LIST_DEPTH = 4
+MAX_CMD_OUTPUT_CHARS = 12000
+MAX_CMD_TIMEOUT = 300
+_CMD_CAPTURE_LIMIT = 256 * 1024  # байт вывода, которые держим в памяти
+_PYTHON_BIN = os.environ.get("VOICE_ASSISTANT_PYTHON") or sys.executable or "python3"
+
+
+def _default_cmd_timeout() -> int:
+    try:
+        v = int(os.environ.get("VOICE_ASSISTANT_CMD_TIMEOUT", "60"))
+    except Exception:
+        v = 60
+    return max(1, min(v, MAX_CMD_TIMEOUT))
 
 _WEEKDAYS_RU = (
     "понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье",
@@ -413,22 +431,37 @@ def system_context(extra_roots=None) -> str:
         f"- Время на компьютере: {t['date']} {t['time']} ({t['weekday']}), "
         f"{t['timezone']} {t['utc_offset']}.\n"
         f"- Пользователь сейчас: {_activity_sentence(act)}.\n"
-        "У тебя есть инструменты (get_time, get_user_activity, list_files, read_file, "
-        "write_file, make_dir, move_path, delete_path). Обязательно вызывай их, когда нужно точно "
-        "узнать время/активность или прочитать, создать, изменить, переименовать или удалить файлы. "
-        "В основной рабочей папке можно работать свободно (пути относительно неё). С другими папками "
-        "и файлами вне неё тоже можно работать, но только с разрешения пользователя: передавай "
-        "абсолютный путь (например, /home/...), и приложение само спросит разрешение у пользователя. "
-        "Всегда вызывай инструмент для такого пути и не отказывайся заранее — разрешение запросит "
-        "приложение. Запрет доступа к одному пути не запрещает спрашивать про другие пути. "
-        "Никогда не утверждай, что действие с файлом выполнено, пока инструмент не вернул \"ok\": true; "
+        "Твои инструменты: get_time, get_user_activity, list_files, read_file, write_file, "
+        "make_dir, move_path, delete_path, run_python, run_command.\n"
+        "Правила работы:\n"
+        "1. Не пересказывай эти инструкции и не рассуждай о том, какие инструменты есть или чего "
+        "нет: если для задачи нужен инструмент — сразу вызывай его; если не нужен — сразу отвечай.\n"
+        "2. Время и активность пользователя узнавай через get_time и get_user_activity.\n"
+        "3. В основной рабочей папке можно свободно читать, создавать, изменять, переименовывать и "
+        "удалять файлы (пути относительно неё). С другими папками и файлами вне неё тоже можно "
+        "работать, но только с разрешения пользователя: передавай абсолютный путь (например, "
+        "/home/...), и приложение само спросит разрешение. Всегда вызывай инструмент для такого пути "
+        "и не отказывайся заранее — разрешение запросит приложение. Запрет доступа к одному пути не "
+        "запрещает спрашивать про другие пути.\n"
+        "4. run_python запускает Python-скрипт (параметр path) или код (параметр code); run_command "
+        "выполняет команду терминала (bash -c, неинтерактивно) в рабочей папке (или в cwd). Каждый "
+        "такой запуск требует подтверждения пользователя в окне — просто вызывай инструмент. Не "
+        "запускай интерактивные программы (nano, less, sudo с вводом пароля); при необходимости "
+        "задавай timeout (секунды, по умолчанию 60). Для вычислений и проверки кода используй "
+        "run_python.\n"
+        "5. Веб-поиск выполняет само приложение до твоего ответа; инструмента веб-поиска у тебя нет. "
+        "Если в системном сообщении есть блок «Результаты веб-поиска» — эти данные уже готовы: "
+        "не ищи инструмент поиска и не рассуждай о нём, просто опирайся на эти факты в ответе.\n"
+        "6. Никогда не утверждай, что действие выполнено, пока инструмент не вернул \"ok\": true; "
         "при ошибке инструмента честно сообщи её. Если пользователь запретил доступ — не пытайся "
-        "обойти запрет, а честно скажи, что доступа нет. Не выдумывай содержимое файлов."
+        "обойти запрет, а честно скажи, что доступа нет. Не выдумывай содержимое файлов и "
+        "результаты команд."
     )
 
 
 # ------------------------------------------------------ описание путей инструментов
 _PATH_TOOLS = ("list_files", "read_file", "write_file", "make_dir", "move_path", "delete_path")
+_EXEC_TOOLS = ("run_python", "run_command")
 
 
 def _iter_tool_paths(name: str, args: dict):
@@ -448,9 +481,119 @@ def _iter_tool_paths(name: str, args: dict):
         yield "destination", dst
 
 
+def _display_path(ws: str, real: str) -> str:
+    if _within(real, ws):
+        return "." if real == ws else os.path.relpath(real, ws).replace(os.sep, "/")
+    return real
+
+
+def _exec_cwd(args: dict, ws: str) -> str:
+    raw = args.get("cwd")
+    if raw in (None, ""):
+        return ws
+    cleaned = _clean_input_path(raw)
+    cand = cleaned if os.path.isabs(cleaned) else os.path.join(ws, cleaned)
+    real = os.path.realpath(cand)
+    if not os.path.isdir(real):
+        raise ToolError(f"рабочая папка не найдена: {_display_path(ws, real)}")
+    return real
+
+
+def _exec_timeout(args: dict) -> int:
+    t = args.get("timeout")
+    if t is None or t == "":
+        return _default_cmd_timeout()
+    return max(1, min(_as_int(t, _default_cmd_timeout()), MAX_CMD_TIMEOUT))
+
+
+def _exec_argv(args: dict) -> list[str]:
+    raw = args.get("args")
+    if raw in (None, ""):
+        return []
+    if isinstance(raw, str):
+        try:
+            return shlex.split(raw)
+        except ValueError:
+            return raw.split()
+    if isinstance(raw, (list, tuple)):
+        return [str(x) for x in raw]
+    return [str(raw)]
+
+
+def _exec_preview(name: str, args: dict):
+    """Строка команды для карточки разрешения и список дополнительных внешних путей."""
+    ws = ensure_workspace()
+    extra_paths: list[str] = []
+    if name == "run_command":
+        raw = args.get("command")
+        cmd = "" if raw is None else str(raw)
+        cmd = cmd.strip()
+        if not cmd:
+            return None
+        try:
+            cwd = _exec_cwd(args, ws)
+            if cwd != ws:
+                extra_paths.append(_display_path(ws, cwd))
+        except ToolError:
+            pass
+        return cmd, extra_paths
+    if name == "run_python":
+        raw_path = args.get("path")
+        path = "" if raw_path in (None, "") else str(raw_path).strip()
+        raw_code = args.get("code")
+        code = raw_code if isinstance(raw_code, str) else ("" if raw_code is None else str(raw_code))
+        if not path and not code.strip():
+            return None
+        argv = _exec_argv(args)
+        if path:
+            cleaned = _clean_input_path(path)
+            cand = cleaned if os.path.isabs(cleaned) else os.path.join(ws, cleaned)
+            real = os.path.realpath(cand)
+            if not _within(real, ws):
+                extra_paths.append(real)
+            preview = "python3 " + cleaned
+            if argv:
+                preview += " " + " ".join(shlex.quote(a) for a in argv)
+        else:
+            preview = "python3 - <<'PY'\n" + code.strip() + "\nPY"
+        try:
+            cwd = _exec_cwd(args, ws)
+            if cwd != ws and _display_path(ws, cwd) not in extra_paths:
+                extra_paths.append(_display_path(ws, cwd))
+        except ToolError:
+            pass
+        return preview, extra_paths
+    return None
+
+
+def _exec_needs(name: str, args: dict) -> list[dict]:
+    try:
+        preview = _exec_preview(name, args)
+    except Exception:
+        preview = None
+    if not preview:
+        return []
+    command, extra_paths = preview
+    key_src = json.dumps(
+        {"tool": name, "args": args}, ensure_ascii=False, sort_keys=True, default=str
+    )
+    key = "exec:" + hashlib.sha1(key_src.encode("utf-8")).hexdigest()
+    return [{
+        "path": None,
+        "key": key,
+        "kind": "exec",
+        "command": command,
+        "extra_paths": extra_paths,
+        "folder": None,
+        "folder_grantable": False,
+    }]
+
+
 def preflight(name: str, args: dict | None = None, allowed_roots=None) -> list[dict]:
     """Пути инструмента вне разрешённых папок, для которых нужно разрешение."""
     args = args if isinstance(args, dict) else {}
+    if name in _EXEC_TOOLS:
+        return _exec_needs(name, args)
     if name not in _PATH_TOOLS:
         return []
     try:
@@ -496,6 +639,13 @@ def permission_action_label(name: str, args: dict | None = None) -> str:
         if _as_bool(args.get("recursive"), False):
             return "Удалить папку со всем содержимым"
         return "Удалить файл или папку"
+    if name == "run_command":
+        return "Выполнить команду в терминале"
+    if name == "run_python":
+        raw_path = args.get("path")
+        if raw_path not in (None, "") and str(raw_path).strip():
+            return "Запустить Python-скрипт"
+        return "Запустить Python-код"
     return "Доступ к файлам"
 
 
@@ -504,22 +654,32 @@ def permission_info(name: str, args: dict | None, needs: list[dict]) -> dict:
     args = args if isinstance(args, dict) else {}
     paths: list[str] = []
     folders: list[str] = []
+    commands: list[str] = []
     all_grantable = True
     for n in needs or []:
         p = n.get("path")
         if p and p not in paths:
             paths.append(p)
+        for ep in n.get("extra_paths") or []:
+            if ep and ep not in paths:
+                paths.append(ep)
+        c = n.get("command")
+        if c and c not in commands:
+            commands.append(c)
+        if c:
+            all_grantable = False
         if n.get("folder_grantable") and n.get("folder"):
             f = n["folder"]
             if f not in folders:
                 folders.append(f)
         else:
             all_grantable = False
-    can_folder = bool(needs) and all_grantable and bool(folders)
+    can_folder = bool(needs) and all_grantable and bool(folders) and not commands
     return {
         "tool": name,
         "action": permission_action_label(name, args),
         "paths": paths,
+        "command": "\n".join(commands) if commands else None,
         "folders": folders if can_folder else [],
         "can_grant_folder": can_folder,
     }
@@ -738,6 +898,190 @@ def _tool_delete_path(args: dict, ctx: Sandbox) -> dict:
     return {"path": disp, "deleted": True, "recursive": recursive}
 
 
+def _kill_process_group(proc: subprocess.Popen):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1.5)
+        return
+    except Exception:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
+def _run_process(cmd: list[str], cwd: str, timeout: int, cancel_event=None):
+    """Запустить процесс в отдельной группе, вернуть (rc, output, timed_out, cancelled, elapsed, truncated)."""
+    start = time.monotonic()
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError as e:
+        raise ToolError(f"не удалось запустить процесс: {e}")
+    chunks: list[bytes] = []
+    captured = 0
+    hit_limit = False
+
+    def reader():
+        nonlocal captured, hit_limit
+        try:
+            while True:
+                data = proc.stdout.read(4096) if proc.stdout is not None else b""
+                if not data:
+                    break
+                if captured < _CMD_CAPTURE_LIMIT:
+                    take = data[: _CMD_CAPTURE_LIMIT - captured]
+                    chunks.append(take)
+                    captured += len(take)
+                if captured >= _CMD_CAPTURE_LIMIT:
+                    hit_limit = True
+        except Exception:
+            pass
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    timed_out = False
+    cancelled = False
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+        if time.monotonic() - start > timeout:
+            timed_out = True
+            break
+        time.sleep(0.05)
+    if timed_out or cancelled:
+        _kill_process_group(proc)
+    try:
+        rc = proc.wait(timeout=2.0)
+    except Exception:
+        _kill_process_group(proc)
+        rc = -9
+    t.join(timeout=2.0)
+    elapsed = round(time.monotonic() - start, 2)
+    raw = b"".join(chunks)
+    out = raw.decode("utf-8", "replace")
+    truncated = hit_limit or len(out) > MAX_CMD_OUTPUT_CHARS
+    if len(out) > MAX_CMD_OUTPUT_CHARS:
+        head = int(MAX_CMD_OUTPUT_CHARS * 0.65)
+        tail = max(0, MAX_CMD_OUTPUT_CHARS - head)
+        out = out[:head].rstrip() + "\n…[вывод обрезан]…\n" + (out[-tail:].lstrip() if tail else "")
+    elif hit_limit:
+        out = out.rstrip() + "\n…[вывод обрезан]…"
+    return rc, out, timed_out, cancelled, elapsed, truncated
+
+
+def _tool_run_command(args: dict, _ctx=None, cancel_event=None) -> dict:
+    raw = args.get("command")
+    cmd = "" if raw is None else str(raw)
+    cmd = cmd.strip()
+    if not cmd:
+        raise ToolError("нужен параметр command")
+    ws = ensure_workspace()
+    cwd = _exec_cwd(args, ws)
+    timeout = _exec_timeout(args)
+    rc, out, timed_out, cancelled, elapsed, truncated = _run_process(
+        ["/bin/bash", "-c", cmd], cwd, timeout, cancel_event
+    )
+    ok = rc == 0 and not timed_out and not cancelled
+    result = {
+        "ok": ok,
+        "command": cmd,
+        "cwd": _display_path(ws, cwd),
+        "exit_code": rc,
+        "output": out,
+        "timed_out": timed_out,
+        "truncated": truncated,
+        "duration_s": elapsed,
+    }
+    if cancelled:
+        result["error"] = "выполнение команды отменено пользователем"
+    elif timed_out:
+        result["error"] = f"таймаут {timeout} с: процесс остановлен"
+    elif rc != 0:
+        result["error"] = f"команда завершилась с кодом {rc}"
+    return result
+
+
+def _tool_run_python(args: dict, _ctx=None, cancel_event=None) -> dict:
+    raw_path = args.get("path")
+    path = "" if raw_path in (None, "") else str(raw_path).strip()
+    raw_code = args.get("code")
+    code = raw_code if isinstance(raw_code, str) else ("" if raw_code is None else str(raw_code))
+    if not path and not code.strip():
+        raise ToolError("нужен параметр path (файл .py) или code (код Python)")
+    ws = ensure_workspace()
+    cwd = _exec_cwd(args, ws)
+    timeout = _exec_timeout(args)
+    argv = _exec_argv(args)
+    tmp_file = None
+    try:
+        if path:
+            cleaned = _clean_input_path(path)
+            cand = cleaned if os.path.isabs(cleaned) else os.path.join(ws, cleaned)
+            script = os.path.realpath(cand)
+            disp = _display_path(ws, script)
+            if not os.path.exists(script):
+                raise ToolError(f"файл не найден: {disp}")
+            if os.path.isdir(script):
+                raise ToolError(f"это папка, а не файл: {disp}")
+            shown = disp
+        else:
+            tmpdir = os.path.join(CACHE_DIR, "tmp")
+            os.makedirs(tmpdir, exist_ok=True)
+            fd, tmp_file = tempfile.mkstemp(prefix="ornit_", suffix=".py", dir=tmpdir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(code)
+            script = tmp_file
+            shown = "(встроенный код)"
+        rc, out, timed_out, cancelled, elapsed, truncated = _run_process(
+            [_PYTHON_BIN, script] + argv, cwd, timeout, cancel_event
+        )
+    finally:
+        if tmp_file:
+            try:
+                os.unlink(tmp_file)
+            except OSError:
+                pass
+    ok = rc == 0 and not timed_out and not cancelled
+    result = {
+        "ok": ok,
+        "script": shown,
+        "args": argv,
+        "cwd": _display_path(ws, cwd),
+        "exit_code": rc,
+        "output": out,
+        "timed_out": timed_out,
+        "truncated": truncated,
+        "duration_s": elapsed,
+    }
+    if cancelled:
+        result["error"] = "выполнение Python отменено пользователем"
+    elif timed_out:
+        result["error"] = f"таймаут {timeout} с: процесс остановлен"
+    elif rc != 0:
+        result["error"] = f"Python завершился с кодом {rc}"
+    return result
+
+
 def _tool_get_time(_args: dict, _ctx=None) -> dict:
     info = local_time_info()
     return info
@@ -756,6 +1100,8 @@ _EXECUTORS = {
     "make_dir": _tool_make_dir,
     "move_path": _tool_move_path,
     "delete_path": _tool_delete_path,
+    "run_command": _tool_run_command,
+    "run_python": _tool_run_python,
 }
 
 
@@ -795,6 +1141,16 @@ def action_label(name: str, args: dict) -> str:
         return f"перемещаю {src()} → {dst()}"
     if name == "delete_path":
         return f"удаляю {p()}"
+    if name == "run_command":
+        cmd = str(args.get("command") or "").strip().replace("\n", " ")
+        cmd = " ".join(cmd.split())
+        if len(cmd) > 80:
+            cmd = cmd[:80].rstrip() + "…"
+        return "выполняю команду: " + (cmd or "?")
+    if name == "run_python":
+        raw = args.get("path")
+        script = str(raw).strip() if raw not in (None, "") else ""
+        return "запускаю Python" + (f": {script}" if script else " (код)")
     return f"инструмент {name}"
 
 
@@ -803,6 +1159,7 @@ def execute(
     args: dict | None = None,
     allowed_roots=None,
     exact_paths=None,
+    cancel_event=None,
 ) -> str:
     """Выполнить инструмент и вернуть JSON-строку для сообщения role=tool."""
     args = args if isinstance(args, dict) else {}
@@ -818,9 +1175,15 @@ def execute(
         except ToolError as e:
             return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
     try:
-        res = fn(args, ctx)
-        out = {"ok": True}
-        out.update(res)
+        if name in _EXEC_TOOLS:
+            res = fn(args, ctx, cancel_event=cancel_event)
+        else:
+            res = fn(args, ctx)
+        if isinstance(res, dict) and "ok" in res:
+            out = dict(res)
+        else:
+            out = {"ok": True}
+            out.update(res)
     except PermissionRequired as e:
         out = {
             "ok": False,
@@ -925,6 +1288,53 @@ def _schemas() -> list[dict]:
                 "recursive": {"type": "boolean", "description": "Удалить папку со всем содержимым"},
             },
             ["path"],
+        ),
+        f(
+            "run_python",
+            "Запустить Python-скрипт из файла (path) или переданный код (code) и вернуть вывод, "
+            "код возврата и ошибки. Каждый запуск требует подтверждения пользователя в окне. "
+            "Процесс неинтерактивный; для вычислений и проверки кода используй этот инструмент.",
+            {
+                "path": {
+                    "type": "string",
+                    "description": "Путь к .py файлу относительно рабочей папки или абсолютный. Укажи path или code.",
+                },
+                "code": {
+                    "type": "string",
+                    "description": "Код Python для запуска, если нет файла. Укажи path или code.",
+                },
+                "args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Аргументы командной строки для скрипта",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Рабочая папка для запуска (по умолчанию основная рабочая папка)",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "Таймаут в секундах (1–300, по умолчанию 60)",
+                },
+            },
+        ),
+        f(
+            "run_command",
+            "Выполнить команду в терминале (bash -c, неинтерактивно) в рабочей папке и вернуть "
+            "вывод, код возврата и ошибки. Каждый запуск требует подтверждения пользователя в окне. "
+            "Не запускай интерактивные программы (nano, less, sudo с паролем).",
+            {
+                "command": {"type": "string", "description": "Команда терминала (bash)"},
+                "cwd": {
+                    "type": "string",
+                    "description": "Рабочая папка для команды (по умолчанию основная рабочая папка)",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "Таймаут в секундах (1–300, по умолчанию 60)",
+                },
+            },
+            ["command"],
         ),
     ]
 

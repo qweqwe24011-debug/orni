@@ -1460,10 +1460,17 @@ class AssistantWindow(Gtk.Window):
         action = action[:1].upper() + action[1:]
         paths = [str(p) for p in (info.get("paths") or []) if p]
         folders = [str(f) for f in (info.get("folders") or []) if f]
+        command = str(info.get("command") or "")
         can_folder = bool(info.get("can_grant_folder")) and bool(folders)
         lines = [
             f'<span foreground="#ffd79a" weight="bold">{GLib.markup_escape_text(action)}</span>'
         ]
+        if command:
+            cmd_disp = command if len(command) <= 500 else command[:500].rstrip() + "…"
+            lines.append(
+                '<span foreground="#ffe9c7" font_family="Fira Mono" size="smaller">'
+                f'{GLib.markup_escape_text(cmd_disp)}</span>'
+            )
         for p in paths:
             lines.append(
                 '<span foreground="#ffe9c7" font_family="Fira Mono" size="smaller">'
@@ -1475,7 +1482,11 @@ class AssistantWindow(Gtk.Window):
                 f'{GLib.markup_escape_text(", ".join(folders))}</span>'
             )
         self.permission_text.set_markup("\n".join(lines))
-        self.permission_text.set_tooltip_text(action + "\n" + "\n".join(paths))
+        tip_parts = [action]
+        if command:
+            tip_parts.append(command)
+        tip_parts.extend(paths)
+        self.permission_text.set_tooltip_text("\n".join(tip_parts))
         if can_folder:
             self.perm_folder_btn.set_tooltip_text(
                 "Разрешить доступ ко всей папке (и вложенным) до конца текущего диалога:\n"
