@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+"""Хук транскрипции Handy.
+
+Handy вызывает этот файл перед вставкой текста: текст приходит на stdin,
+то, что мы напечатаем в stdout, Handy вставит в активное поле.
+
+* Если наш интерфейс запущен — отправляем текст на localhost и НИЧЕГО не
+  печатаем (Handy ничего не вставляет).
+* Если интерфейс не запущен — печатаем текст как есть, чтобы Handy работал
+  как обычная диктовка.
+"""
+import json
+import os
+import sys
+import urllib.request
+
+PORT = int(os.environ.get("VOICE_ASSISTANT_PORT", "8765"))
+
+
+def main() -> int:
+    text = sys.stdin.read()
+    if not text.strip():
+        return 0
+    try:
+        data = json.dumps({"text": text}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/transcription",
+            data=data,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            if resp.status == 200:
+                return 0  # доставлено в интерфейс — ничего не вставляем
+    except Exception:
+        pass
+    sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
