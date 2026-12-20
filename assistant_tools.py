@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Локальные инструменты голосового ассистента.
 
-* одна рабочая папка (по умолчанию ~/ornit-workspace) — чтение/запись/список/удаление;
+* основная рабочая папка (по умолчанию ~/ornit-workspace) — свободный доступ;
+* другие папки и файлы — только с разрешения пользователя (запрос в интерфейсе);
 * время компьютера;
 * активное окно пользователя (COSMIC Wayland: zcosmic_toplevel_info_v1 через
   маленький C-помощник helpers/active_window.c).
 
-Доступ к файлам ограничен рабочей папкой: пути вне неё отклоняются.
+Любой путь приводится к реальному (realpath) и проверяется песочницей: обход
+через `..`, абсолютные пути и симлинки наружу без разрешения отклоняется.
 """
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import json
 import os
 import shutil
@@ -36,11 +39,29 @@ _WEEKDAYS_RU = (
 )
 _SELF_APP_IDS = {"voice-assistant", "voice_assistant", "voiceassistant"}
 _SELF_TITLES = {"голосовой ассистент"}
+
+# Папки, которые нельзя разрешить целиком одной кнопкой (только разово).
+_BROAD_EXACT = {"/", "/home", "/tmp", "/mnt", "/media"}
+_SYSTEM_ROOTS = (
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot",
+    "/dev", "/proc", "/sys", "/run", "/root", "/var", "/opt", "/srv",
+)
+
 _compile_lock = threading.Lock()
 
 
 class ToolError(Exception):
     """Ошибка выполнения инструмента (показывается модели как текст)."""
+
+
+class PermissionRequired(Exception):
+    """Путь вне разрешённых папок: нужно спросить разрешение у пользователя."""
+
+    def __init__(self, paths: list[str]):
+        self.paths = list(paths)
+        super().__init__(
+            "требуется разрешение пользователя на доступ к: " + ", ".join(self.paths)
+        )
 
 
 # ------------------------------------------------------------------ папка
@@ -58,30 +79,104 @@ def ensure_workspace() -> str:
     return path
 
 
-def _resolve(path) -> str:
-    """Превратить путь (относительный или абсолютный) в реальный путь внутри рабочей папки."""
-    root = ensure_workspace()
+def _norm_root(path: str) -> str:
+    return os.path.realpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _within(real: str, root: str) -> bool:
+    return real == root or real.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _clean_input_path(path) -> str:
     if not isinstance(path, str):
         path = "" if path is None else str(path)
     path = path.strip().replace("\x00", "")
     if not path:
         path = "."
-    candidate = path if os.path.isabs(path) else os.path.join(root, path)
-    real = os.path.realpath(candidate)
-    if real != root and not real.startswith(root + os.sep):
-        raise ToolError(
-            f"доступ запрещён: путь вне рабочей папки ({root}). "
-            "Можно работать только с файлами внутри неё."
-        )
-    return real
+    if path == "~" or path.startswith("~/"):
+        path = os.path.expanduser(path)
+    return path
+
+
+def _real_path(root: str, path) -> str:
+    cleaned = _clean_input_path(path)
+    candidate = cleaned if os.path.isabs(cleaned) else os.path.join(root, cleaned)
+    return os.path.realpath(candidate)
+
+
+def _folder_grantable(folder: str) -> bool:
+    """Можно ли выдать разрешение на всю папку (не системный/домашний корень)."""
+    f = _norm_root(folder)
+    if f in _BROAD_EXACT:
+        return False
+    if any(_within(f, r) for r in _SYSTEM_ROOTS):
+        return False
+    home = _norm_root("~")
+    if f == home or _within(home, f):
+        return False  # сама домашняя папка или её предок
+    if _within(f, "/home") and not _within(f, home):
+        return False  # чужие домашние папки
+    try:
+        rel = os.path.relpath(f, home)
+    except ValueError:
+        rel = ""
+    if rel and not rel.startswith(".."):
+        first = rel.split(os.sep)[0]
+        if first.startswith("."):
+            return False  # скрытые папки верхнего уровня (~/.config, ~/.ssh, ...)
+    return True
+
+
+class Sandbox:
+    """Проверка путей: рабочая папка + разрешённые пользователем папки/пути."""
+
+    def __init__(self, allowed_roots=None, exact_paths=None):
+        self.workspace = ensure_workspace()
+        self.extra_roots: list[str] = []
+        for r in allowed_roots or ():
+            if not r:
+                continue
+            rr = _norm_root(str(r))
+            if rr not in self.extra_roots:
+                self.extra_roots.append(rr)
+        self.exact_paths = {_norm_root(str(p)) for p in (exact_paths or ()) if p}
+
+    def real(self, path) -> str:
+        return _real_path(self.workspace, path)
+
+    def is_allowed(self, real: str) -> bool:
+        if _within(real, self.workspace):
+            return True
+        if real in self.exact_paths:
+            return True
+        return any(_within(real, r) for r in self.extra_roots)
+
+    def resolve(self, path) -> str:
+        real = self.real(path)
+        if not self.is_allowed(real):
+            raise PermissionRequired([real])
+        return real
+
+    def display(self, real: str) -> str:
+        if _within(real, self.workspace):
+            if real == self.workspace:
+                return "."
+            return os.path.relpath(real, self.workspace).replace(os.sep, "/")
+        return real
+
+
+def _resolve(path, allowed_roots=None, exact_paths=None) -> str:
+    """Совместимый враппер: реальный путь, если он разрешён, иначе PermissionRequired."""
+    return Sandbox(allowed_roots=allowed_roots, exact_paths=exact_paths).resolve(path)
 
 
 def _rel(real: str) -> str:
     root = ensure_workspace()
     if real == root:
         return "."
-    rel = os.path.relpath(real, root)
-    return rel.replace(os.sep, "/")
+    if _within(real, root):
+        return os.path.relpath(real, root).replace(os.sep, "/")
+    return real
 
 
 def _as_bool(v, default: bool = False) -> bool:
@@ -297,35 +392,149 @@ def _activity_sentence(act: dict) -> str:
     return "нет данных об активном окне"
 
 
-def system_context() -> str:
+def system_context(extra_roots=None) -> str:
     """Краткие локальные сведения, добавляемые в системный промпт каждого запроса."""
     t = local_time_info()
     ws = ensure_workspace()
     act = get_activity(include_windows=True)
+    home = os.path.expanduser("~")
+    extra_lines = ""
+    extra = [str(r) for r in (extra_roots or []) if r]
+    if extra:
+        extra_lines = (
+            "- Дополнительно разрешённые пользователем папки в этом диалоге: "
+            + "; ".join(extra) + ".\n"
+        )
     return (
         "Локальные сведения о компьютере (на момент запроса):\n"
-        f"- Рабочая папка (единственная доступная для файлов): {ws}\n"
+        f"- Домашняя папка пользователя: {home}\n"
+        f"- Основная рабочая папка (свободный доступ): {ws}\n"
+        f"{extra_lines}"
         f"- Время на компьютере: {t['date']} {t['time']} ({t['weekday']}), "
         f"{t['timezone']} {t['utc_offset']}.\n"
         f"- Пользователь сейчас: {_activity_sentence(act)}.\n"
         "У тебя есть инструменты (get_time, get_user_activity, list_files, read_file, "
         "write_file, make_dir, move_path, delete_path). Обязательно вызывай их, когда нужно точно "
-        "узнать время/активность или прочитать, создать, изменить, переименовать или удалить файлы "
-        "в рабочей папке. Никогда не утверждай, что действие с файлом выполнено, пока инструмент не "
-        "вернул \"ok\": true; при ошибке инструмента честно сообщи её. Не выдумывай содержимое "
-        "файлов и не обращайся к путям вне рабочей папки."
+        "узнать время/активность или прочитать, создать, изменить, переименовать или удалить файлы. "
+        "В основной рабочей папке можно работать свободно (пути относительно неё). С другими папками "
+        "и файлами вне неё тоже можно работать, но только с разрешения пользователя: передавай "
+        "абсолютный путь (например, /home/...), и приложение само спросит разрешение у пользователя. "
+        "Всегда вызывай инструмент для такого пути и не отказывайся заранее — разрешение запросит "
+        "приложение. Запрет доступа к одному пути не запрещает спрашивать про другие пути. "
+        "Никогда не утверждай, что действие с файлом выполнено, пока инструмент не вернул \"ok\": true; "
+        "при ошибке инструмента честно сообщи её. Если пользователь запретил доступ — не пытайся "
+        "обойти запрет, а честно скажи, что доступа нет. Не выдумывай содержимое файлов."
     )
 
 
+# ------------------------------------------------------ описание путей инструментов
+_PATH_TOOLS = ("list_files", "read_file", "write_file", "make_dir", "move_path", "delete_path")
+
+
+def _iter_tool_paths(name: str, args: dict):
+    """Все пути, которые инструмент собирается использовать (поле, значение)."""
+    if name == "list_files":
+        yield "path", args.get("path", ".")
+    elif name in ("read_file", "write_file", "make_dir", "delete_path"):
+        yield "path", args.get("path")
+    elif name == "move_path":
+        src = args.get("source")
+        if src in (None, ""):
+            src = args.get("src")
+        dst = args.get("destination")
+        if dst in (None, ""):
+            dst = args.get("dst")
+        yield "source", src
+        yield "destination", dst
+
+
+def preflight(name: str, args: dict | None = None, allowed_roots=None) -> list[dict]:
+    """Пути инструмента вне разрешённых папок, для которых нужно разрешение."""
+    args = args if isinstance(args, dict) else {}
+    if name not in _PATH_TOOLS:
+        return []
+    try:
+        sb = Sandbox(allowed_roots=allowed_roots)
+    except ToolError:
+        return []
+    needs: list[dict] = []
+    seen: set[str] = set()
+    for field, raw in _iter_tool_paths(name, args):
+        real = sb.real(raw)
+        if sb.is_allowed(real) or real in seen:
+            continue
+        seen.add(real)
+        if name == "move_path":
+            folder = os.path.dirname(real) or "/"
+        elif os.path.isdir(real):
+            folder = real
+        else:
+            folder = os.path.dirname(real) or "/"
+        folder = _norm_root(folder)
+        needs.append({
+            "path": real,
+            "field": field,
+            "folder": folder,
+            "folder_grantable": _folder_grantable(folder),
+        })
+    return needs
+
+
+def permission_action_label(name: str, args: dict | None = None) -> str:
+    args = args if isinstance(args, dict) else {}
+    if name == "list_files":
+        return "Просмотреть папку" + (" рекурсивно" if _as_bool(args.get("recursive"), False) else "")
+    if name == "read_file":
+        return "Прочитать файл"
+    if name == "write_file":
+        return "Дописать в файл" if _as_bool(args.get("append"), False) else "Записать файл"
+    if name == "make_dir":
+        return "Создать папку"
+    if name == "move_path":
+        return "Переместить или переименовать"
+    if name == "delete_path":
+        if _as_bool(args.get("recursive"), False):
+            return "Удалить папку со всем содержимым"
+        return "Удалить файл или папку"
+    return "Доступ к файлам"
+
+
+def permission_info(name: str, args: dict | None, needs: list[dict]) -> dict:
+    """Данные для запроса разрешения в интерфейсе."""
+    args = args if isinstance(args, dict) else {}
+    paths: list[str] = []
+    folders: list[str] = []
+    all_grantable = True
+    for n in needs or []:
+        p = n.get("path")
+        if p and p not in paths:
+            paths.append(p)
+        if n.get("folder_grantable") and n.get("folder"):
+            f = n["folder"]
+            if f not in folders:
+                folders.append(f)
+        else:
+            all_grantable = False
+    can_folder = bool(needs) and all_grantable and bool(folders)
+    return {
+        "tool": name,
+        "action": permission_action_label(name, args),
+        "paths": paths,
+        "folders": folders if can_folder else [],
+        "can_grant_folder": can_folder,
+    }
+
+
 # --------------------------------------------------------- файловые операции
-def _tool_list_files(args: dict) -> dict:
-    real = _resolve(args.get("path", "."))
+def _tool_list_files(args: dict, ctx: Sandbox) -> dict:
+    real = ctx.resolve(args.get("path", "."))
+    disp = ctx.display(real)
     if not os.path.exists(real):
-        raise ToolError(f"путь не найден: {_rel(real)}")
+        raise ToolError(f"путь не найден: {disp}")
     if not os.path.isdir(real):
-        raise ToolError(f"это не папка: {_rel(real)}")
+        raise ToolError(f"это не папка: {disp}")
     recursive = _as_bool(args.get("recursive"), False)
-    root = ensure_workspace()
+    root = ctx.workspace
     entries: list[dict] = []
     truncated = False
 
@@ -335,7 +544,7 @@ def _tool_list_files(args: dict) -> dict:
             st = os.lstat(real_path)
         except OSError:
             return
-        rel = _rel(real_path)
+        rel = ctx.display(real_path)
         if os.path.islink(real_path):
             typ = "symlink"
         elif os.path.isdir(real_path):
@@ -355,7 +564,7 @@ def _tool_list_files(args: dict) -> dict:
         try:
             names = sorted(os.listdir(dir_real))
         except OSError as e:
-            raise ToolError(f"не удалось прочитать папку {_rel(dir_real)}: {e}")
+            raise ToolError(f"не удалось прочитать папку {ctx.display(dir_real)}: {e}")
         for name in names:
             if len(entries) >= MAX_LIST_ENTRIES:
                 truncated = True
@@ -369,30 +578,32 @@ def _tool_list_files(args: dict) -> dict:
 
     walk(real, 0)
     return {
-        "path": _rel(real),
+        "path": disp,
         "workspace": root,
+        "scope": "workspace" if _within(real, root) else "external",
         "entries": entries,
         "count": len(entries),
         "truncated": truncated,
     }
 
 
-def _tool_read_file(args: dict) -> dict:
-    real = _resolve(args.get("path"))
+def _tool_read_file(args: dict, ctx: Sandbox) -> dict:
+    real = ctx.resolve(args.get("path"))
+    disp = ctx.display(real)
     if not os.path.exists(real):
-        raise ToolError(f"файл не найден: {_rel(real)}")
+        raise ToolError(f"файл не найден: {disp}")
     if os.path.isdir(real):
-        raise ToolError(f"это папка, а не файл: {_rel(real)}; используй list_files")
+        raise ToolError(f"это папка, а не файл: {disp}; используй list_files")
     if not os.path.isfile(real):
-        raise ToolError(f"не обычный файл: {_rel(real)}")
+        raise ToolError(f"не обычный файл: {disp}")
     try:
         size = os.path.getsize(real)
         with open(real, "rb") as f:
             raw = f.read(4 * 1024 * 1024)
     except OSError as e:
-        raise ToolError(f"не удалось прочитать {_rel(real)}: {e}")
+        raise ToolError(f"не удалось прочитать {disp}: {e}")
     if b"\x00" in raw[:8192]:
-        raise ToolError(f"файл выглядит бинарным: {_rel(real)} ({size} байт)")
+        raise ToolError(f"файл выглядит бинарным: {disp} ({size} байт)")
     text = raw.decode("utf-8", "replace")
     all_lines = text.splitlines()
     total_lines = len(all_lines)
@@ -413,7 +624,7 @@ def _tool_read_file(args: dict) -> dict:
     if truncated:
         out = out[:max_chars].rstrip() + "\n…[обрезано]"
     return {
-        "path": _rel(real),
+        "path": disp,
         "size": size,
         "total_lines": total_lines,
         "first_line": first_line,
@@ -422,7 +633,7 @@ def _tool_read_file(args: dict) -> dict:
     }
 
 
-def _tool_write_file(args: dict) -> dict:
+def _tool_write_file(args: dict, ctx: Sandbox) -> dict:
     content = args.get("content")
     if content is None:
         raise ToolError("нужен параметр content")
@@ -430,12 +641,13 @@ def _tool_write_file(args: dict) -> dict:
         content = str(content)
     if len(content) > MAX_WRITE_CHARS:
         raise ToolError(f"слишком большой текст ({len(content)} символов; максимум {MAX_WRITE_CHARS})")
-    real = _resolve(args.get("path"))
-    root = ensure_workspace()
+    real = ctx.resolve(args.get("path"))
+    disp = ctx.display(real)
+    root = ctx.workspace
     if real == root:
         raise ToolError("нельзя записать файл поверх самой рабочей папки")
     if os.path.isdir(real):
-        raise ToolError(f"это папка: {_rel(real)}")
+        raise ToolError(f"это папка: {disp}")
     append = _as_bool(args.get("append"), False)
     existed = os.path.exists(real)
     try:
@@ -445,57 +657,67 @@ def _tool_write_file(args: dict) -> dict:
         with open(real, "a" if append else "w", encoding="utf-8") as f:
             f.write(content)
     except OSError as e:
-        raise ToolError(f"не удалось записать {_rel(real)}: {e}")
+        raise ToolError(f"не удалось записать {disp}: {e}")
     data = content.encode("utf-8")
     return {
-        "path": _rel(real),
+        "path": disp,
         "bytes_written": len(data),
         "mode": "appended" if append else ("updated" if existed else "created"),
     }
 
 
-def _tool_make_dir(args: dict) -> dict:
-    real = _resolve(args.get("path"))
-    root = ensure_workspace()
+def _tool_make_dir(args: dict, ctx: Sandbox) -> dict:
+    real = ctx.resolve(args.get("path"))
+    disp = ctx.display(real)
+    root = ctx.workspace
     if real == root:
         return {"path": ".", "created": False}
     if os.path.exists(real) and not os.path.isdir(real):
-        raise ToolError(f"файл с таким именем уже существует: {_rel(real)}")
+        raise ToolError(f"файл с таким именем уже существует: {disp}")
     existed = os.path.isdir(real)
     try:
         os.makedirs(real, exist_ok=True)
     except OSError as e:
-        raise ToolError(f"не удалось создать папку {_rel(real)}: {e}")
-    return {"path": _rel(real), "created": not existed}
+        raise ToolError(f"не удалось создать папку {disp}: {e}")
+    return {"path": disp, "created": not existed}
 
 
-def _tool_move_path(args: dict) -> dict:
-    src = _resolve(args.get("source") or args.get("src"))
-    dst = _resolve(args.get("destination") or args.get("dst"))
-    root = ensure_workspace()
+def _tool_move_path(args: dict, ctx: Sandbox) -> dict:
+    src = ctx.resolve(args.get("source") if args.get("source") not in (None, "") else args.get("src"))
+    dst = ctx.resolve(args.get("destination") if args.get("destination") not in (None, "") else args.get("dst"))
+    sdisp = ctx.display(src)
+    ddisp = ctx.display(dst)
+    root = ctx.workspace
     if src == root:
         raise ToolError("нельзя перемещать саму рабочую папку")
     if not os.path.exists(src):
-        raise ToolError(f"источник не найден: {_rel(src)}")
+        raise ToolError(f"источник не найден: {sdisp}")
     if os.path.exists(dst):
-        raise ToolError(f"назначение уже существует: {_rel(dst)}")
+        raise ToolError(f"назначение уже существует: {ddisp}")
     try:
         parent = os.path.dirname(dst)
         if parent and parent != root:
             os.makedirs(parent, exist_ok=True)
-        os.rename(src, dst)
+        try:
+            os.rename(src, dst)
+        except OSError as e:
+            if e.errno == errno.EXDEV:
+                shutil.move(src, dst)
+            else:
+                raise
     except OSError as e:
-        raise ToolError(f"не удалось переместить {_rel(src)} → {_rel(dst)}: {e}")
-    return {"source": _rel(src), "destination": _rel(dst), "moved": True}
+        raise ToolError(f"не удалось переместить {sdisp} → {ddisp}: {e}")
+    return {"source": sdisp, "destination": ddisp, "moved": True}
 
 
-def _tool_delete_path(args: dict) -> dict:
-    real = _resolve(args.get("path"))
-    root = ensure_workspace()
+def _tool_delete_path(args: dict, ctx: Sandbox) -> dict:
+    real = ctx.resolve(args.get("path"))
+    disp = ctx.display(real)
+    root = ctx.workspace
     if real == root:
         raise ToolError("нельзя удалить саму рабочую папку")
     if not os.path.exists(real) and not os.path.islink(real):
-        raise ToolError(f"путь не найден: {_rel(real)}")
+        raise ToolError(f"путь не найден: {disp}")
     recursive = _as_bool(args.get("recursive"), False)
     try:
         if os.path.isdir(real) and not os.path.islink(real):
@@ -503,7 +725,7 @@ def _tool_delete_path(args: dict) -> dict:
                 shutil.rmtree(real)
             elif os.listdir(real):
                 raise ToolError(
-                    f"папка не пуста: {_rel(real)}; передай recursive=true, если её точно нужно удалить целиком"
+                    f"папка не пуста: {disp}; передай recursive=true, если её точно нужно удалить целиком"
                 )
             else:
                 os.rmdir(real)
@@ -512,16 +734,16 @@ def _tool_delete_path(args: dict) -> dict:
     except ToolError:
         raise
     except OSError as e:
-        raise ToolError(f"не удалось удалить {_rel(real)}: {e}")
-    return {"path": _rel(real), "deleted": True, "recursive": recursive}
+        raise ToolError(f"не удалось удалить {disp}: {e}")
+    return {"path": disp, "deleted": True, "recursive": recursive}
 
 
-def _tool_get_time(_args: dict) -> dict:
+def _tool_get_time(_args: dict, _ctx=None) -> dict:
     info = local_time_info()
     return info
 
 
-def _tool_get_user_activity(args: dict) -> dict:
+def _tool_get_user_activity(args: dict, _ctx=None) -> dict:
     return get_activity(include_windows=_as_bool(args.get("include_windows"), True))
 
 
@@ -545,6 +767,18 @@ def action_label(name: str, args: dict) -> str:
         v = args.get(key)
         return str(v) if v not in (None, "") else "."
 
+    def src():
+        v = args.get("source")
+        if v in (None, ""):
+            v = args.get("src")
+        return str(v) if v not in (None, "") else "?"
+
+    def dst():
+        v = args.get("destination")
+        if v in (None, ""):
+            v = args.get("dst")
+        return str(v) if v not in (None, "") else "?"
+
     if name == "get_time":
         return "узнаю время на компьютере"
     if name == "get_user_activity":
@@ -558,13 +792,18 @@ def action_label(name: str, args: dict) -> str:
     if name == "make_dir":
         return f"создаю папку {p()}"
     if name == "move_path":
-        return f"перемещаю {args.get('source') or args.get('src') or '?'} → {args.get('destination') or args.get('dst') or '?'}"
+        return f"перемещаю {src()} → {dst()}"
     if name == "delete_path":
         return f"удаляю {p()}"
     return f"инструмент {name}"
 
 
-def execute(name: str, args: dict | None = None) -> str:
+def execute(
+    name: str,
+    args: dict | None = None,
+    allowed_roots=None,
+    exact_paths=None,
+) -> str:
     """Выполнить инструмент и вернуть JSON-строку для сообщения role=tool."""
     args = args if isinstance(args, dict) else {}
     fn = _EXECUTORS.get(name)
@@ -572,10 +811,22 @@ def execute(name: str, args: dict | None = None) -> str:
         return json.dumps(
             {"ok": False, "error": f"неизвестный инструмент: {name}"}, ensure_ascii=False
         )
+    ctx = None
+    if name in _PATH_TOOLS:
+        try:
+            ctx = Sandbox(allowed_roots=allowed_roots, exact_paths=exact_paths)
+        except ToolError as e:
+            return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
     try:
-        res = fn(args)
+        res = fn(args, ctx)
         out = {"ok": True}
         out.update(res)
+    except PermissionRequired as e:
+        out = {
+            "ok": False,
+            "error": "требуется разрешение пользователя на доступ к: " + ", ".join(e.paths),
+            "permission_required": True,
+        }
     except ToolError as e:
         out = {"ok": False, "error": str(e)}
     except Exception as e:
@@ -598,7 +849,18 @@ def _schemas() -> list[dict]:
             },
         }
 
-    path_prop = {"type": "string", "description": "Путь относительно рабочей папки (например notes.txt или sub/a.md)"}
+    path_prop = {
+        "type": "string",
+        "description": (
+            "Путь: относительно основной рабочей папки (например notes.txt или sub/a.md) "
+            "или абсолютный (например /home/user/Documents/note.txt). Для путей вне рабочей "
+            "папки пользователь должен дать разрешение."
+        ),
+    }
+    move_path_prop = {
+        "type": "string",
+        "description": "Путь относительно рабочей папки или абсолютный (вне неё — с разрешения пользователя).",
+    }
     return [
         f("get_time", "Узнать точное текущее время, дату, день недели и часовой пояс с компьютера."),
         f(
@@ -609,15 +871,15 @@ def _schemas() -> list[dict]:
         ),
         f(
             "list_files",
-            "Показать файлы и папки в рабочей папке.",
+            "Показать файлы и папки в рабочей папке или в другой папке (с разрешения пользователя).",
             {
-                "path": {"type": "string", "description": "Папка относительно рабочей (по умолчанию корень)"},
+                "path": {"type": "string", "description": "Папка относительно рабочей или абсолютный путь (по умолчанию корень рабочей папки)"},
                 "recursive": {"type": "boolean", "description": "Обходить ли вложенные папки"},
             },
         ),
         f(
             "read_file",
-            "Прочитать текстовый файл из рабочей папки.",
+            "Прочитать текстовый файл из рабочей папки или из другого места (с разрешения пользователя).",
             {
                 "path": path_prop,
                 "start_line": {"type": "integer", "description": "С какой строки (с 1) читать"},
@@ -628,7 +890,8 @@ def _schemas() -> list[dict]:
         ),
         f(
             "write_file",
-            "Создать или перезаписать текстовый файл в рабочей папке (или дописать в конец при append=true).",
+            "Создать или перезаписать текстовый файл в рабочей папке (или дописать при append=true); "
+            "для файлов вне рабочей папки потребуется разрешение пользователя.",
             {
                 "path": path_prop,
                 "content": {"type": "string", "description": "Текст для записи"},
@@ -638,22 +901,25 @@ def _schemas() -> list[dict]:
         ),
         f(
             "make_dir",
-            "Создать папку (включая вложенные) внутри рабочей папки.",
+            "Создать папку (включая вложенные) внутри рабочей папки или в другом месте "
+            "(с разрешения пользователя).",
             {"path": path_prop},
             ["path"],
         ),
         f(
             "move_path",
-            "Переместить или переименовать файл/папку внутри рабочей папки.",
+            "Переместить или переименовать файл/папку внутри рабочей папки или в другом месте "
+            "(с разрешения пользователя).",
             {
-                "source": {"type": "string", "description": "Откуда (относительно рабочей папки)"},
-                "destination": {"type": "string", "description": "Куда (относительно рабочей папки)"},
+                "source": dict(move_path_prop, description="Откуда: относительно рабочей папки или абсолютный путь"),
+                "destination": dict(move_path_prop, description="Куда: относительно рабочей папки или абсолютный путь"),
             },
             ["source", "destination"],
         ),
         f(
             "delete_path",
-            "Удалить файл или папку внутри рабочей папки. Непустую папку — только с recursive=true.",
+            "Удалить файл или папку внутри рабочей папки или в другом месте (с разрешения пользователя). "
+            "Непустую папку — только с recursive=true.",
             {
                 "path": path_prop,
                 "recursive": {"type": "boolean", "description": "Удалить папку со всем содержимым"},

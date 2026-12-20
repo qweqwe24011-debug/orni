@@ -1035,7 +1035,7 @@ class AudioListener:
 class VoiceAssistantController:
     """Состояние диалога, голосовая активация, запись и потоковая генерация Ollama."""
 
-    MODES = ("idle", "recording", "waiting", "searching", "thinking", "answering")
+    MODES = ("idle", "recording", "waiting", "searching", "thinking", "answering", "permission")
 
     def __init__(self, emit):
         self.emit = emit  # emit(event: str, payload) — потокобезопасно (GLib.idle_add)
@@ -1059,6 +1059,9 @@ class VoiceAssistantController:
         self._active_req = 0
         self._cancel_event: threading.Event | None = None
         self._resp = None
+        self._perm_seq = 0
+        self._pending_perm: dict | None = None
+        self._extra_roots: list[str] = []
 
         self._wait_seq = 0
         self._closing = False
@@ -1129,6 +1132,7 @@ class VoiceAssistantController:
             self.chat_id = chat["id"]
             self.messages = [dict(m) for m in chat.get("messages") or []]
             self.context_used = int(chat.get("context_used") or 0)
+            self._extra_roots = []
             self.mode = "idle"
             self.rec_source = None
             self.listener.reset()
@@ -1158,6 +1162,7 @@ class VoiceAssistantController:
                 self.chat_id = self._active_chat["id"]
                 self.messages = []
                 self.context_used = 0
+                self._extra_roots = []
                 self.mode = "idle"
                 self.rec_source = None
                 self.listener.reset()
@@ -1202,6 +1207,39 @@ class VoiceAssistantController:
 
     def stop_speaking(self):
         self.speaker.cancel()
+
+    def resolve_permission(self, perm_id=None, decision: str = "deny") -> bool:
+        """Ответ пользователя на запрос доступа к пути вне рабочей папки."""
+        aliases = {
+            "once": "once", "allow": "once", "allow_once": "once", "yes": "once",
+            "true": "once", "да": "once", "разрешить": "once",
+            "folder": "folder", "allow_folder": "folder", "папка": "folder",
+            "deny": "deny", "reject": "deny", "no": "deny", "false": "deny",
+            "нет": "deny", "запретить": "deny",
+        }
+        dec = aliases.get(str(decision if decision is not None else "").strip().lower())
+        if dec is None:
+            return False
+        with self.lock:
+            entry = self._pending_perm
+            if entry is None or entry.get("decision") is not None:
+                return False
+            if perm_id is not None and str(perm_id) != str(entry["id"]):
+                return False
+            if dec == "folder" and not entry["payload"].get("can_grant_folder"):
+                return False
+            entry["decision"] = dec
+            self._pending_perm = None
+            entry["event"].set()
+        return True
+
+    def _cancel_pending_permission_locked(self):
+        perm = self._pending_perm
+        if perm is not None:
+            if perm.get("decision") is None:
+                perm["decision"] = "cancel"
+            perm["event"].set()
+            self._pending_perm = None
 
     def toggle(self, source: str | None = None):
         now = time.monotonic()
@@ -1356,6 +1394,7 @@ class VoiceAssistantController:
         self._active_req = 0
         if self._cancel_event is not None:
             self._cancel_event.set()
+        self._cancel_pending_permission_locked()
         resp = self._resp
         self._resp = None
         if self.messages and self.messages[-1].get("role") == "user":
@@ -1364,7 +1403,7 @@ class VoiceAssistantController:
 
     def _stop_generation(self):
         with self.lock:
-            if self.mode not in ("searching", "thinking", "answering"):
+            if self.mode not in ("searching", "thinking", "answering", "permission"):
                 return
             if self._cancel_event is not None:
                 self._cancel_event.set()
@@ -1388,6 +1427,7 @@ class VoiceAssistantController:
                 self.chat_id = self._active_chat["id"]
                 self.messages = []
                 self.context_used = 0
+            self._extra_roots = []
             self.mode = "idle"
             self.rec_source = None
             self.listener.reset()
@@ -1425,7 +1465,7 @@ class VoiceAssistantController:
         with self.lock:
             self._wait_seq += 1  # гасим watchdog/ожидание
             old_resp = None
-            if self.mode in ("searching", "thinking", "answering"):
+            if self.mode in ("searching", "thinking", "answering", "permission"):
                 old_resp = self._abort_active_locked()
             self.rec_source = None
             self.messages.append({"role": "user", "content": text})
@@ -1542,6 +1582,110 @@ class VoiceAssistantController:
             return parsed if isinstance(parsed, dict) else {}
         return {}
 
+    def _request_permission(self, req_id, cancel_event, info, resume_mode="thinking"):
+        """Показать в интерфейсе запрос разрешения и дождаться ответа пользователя."""
+        with self.lock:
+            if self._active_req != req_id or cancel_event.is_set():
+                return "cancel"
+            if self._pending_perm is not None:
+                self._cancel_pending_permission_locked()
+            self._perm_seq += 1
+            pid = self._perm_seq
+            payload = dict(info)
+            payload["id"] = pid
+            payload["paths"] = list(payload.get("paths") or [])
+            payload["folders"] = list(payload.get("folders") or [])
+            entry = {"id": pid, "event": threading.Event(), "decision": None, "payload": payload}
+            self._pending_perm = entry
+            prev_mode = self.mode if self.mode in ("thinking", "answering") else resume_mode
+            self.mode = "permission"
+        self.emit("permission_request", payload)
+        self.emit("mode", "permission")
+        while not entry["event"].wait(0.1):
+            if cancel_event.is_set():
+                break
+            with self.lock:
+                if self._active_req != req_id:
+                    break
+        with self.lock:
+            if entry.get("decision") is None:
+                entry["decision"] = "cancel"
+            decision = entry["decision"]
+            if self._pending_perm is entry:
+                self._pending_perm = None
+            active_ok = self._active_req == req_id and not cancel_event.is_set()
+            if not active_ok:
+                decision = "cancel"
+            if active_ok and decision == "folder" and payload.get("can_grant_folder"):
+                for folder in payload.get("folders") or []:
+                    if folder and folder not in self._extra_roots:
+                        self._extra_roots.append(folder)
+            if active_ok and decision in ("once", "folder", "deny"):
+                self.mode = prev_mode
+            else:
+                decision = "cancel"
+        self.emit("permission_closed", pid)
+        if active_ok and decision in ("once", "folder", "deny"):
+            self.emit("mode", prev_mode)
+        return decision
+
+    def _execute_tool(self, req_id, cancel_event, name, args, denied_paths, started):
+        """Выполнить инструмент, при необходимости спросив разрешение на внешние пути."""
+        with self.lock:
+            if self._active_req != req_id or cancel_event.is_set():
+                return None, True
+            extra_roots = tuple(self._extra_roots)
+        needs = assistant_tools.preflight(name, args, allowed_roots=extra_roots)
+        if needs:
+            blocked = [n["path"] for n in needs if n["path"] in denied_paths]
+            if blocked:
+                return json.dumps({
+                    "ok": False,
+                    "error": "Пользователь уже запретил доступ к: " + ", ".join(blocked)
+                    + ". Действие не выполнено; не пытайся обойти запрет.",
+                    "permission_denied": True,
+                }, ensure_ascii=False), False
+            info = assistant_tools.permission_info(name, args, needs)
+            if TOOL_DEBUG:
+                print(
+                    f"[tool] permission request {name} args={json.dumps(args, ensure_ascii=False)} "
+                    f"info={json.dumps(info, ensure_ascii=False)}",
+                    file=sys.stderr, flush=True,
+                )
+            decision = self._request_permission(
+                req_id, cancel_event, info,
+                resume_mode="answering" if started else "thinking",
+            )
+            if decision == "cancel":
+                return None, True
+            if decision == "deny":
+                for n in needs:
+                    denied_paths.add(n["path"])
+                self.emit("tool", "доступ запрещён пользователем")
+                return json.dumps({
+                    "ok": False,
+                    "error": "Пользователь запретил доступ к: " + ", ".join(info["paths"])
+                    + ". Действие не выполнено; не пытайся обойти запрет.",
+                    "permission_denied": True,
+                }, ensure_ascii=False), False
+            if decision == "once":
+                self.emit("tool", assistant_tools.action_label(name, args))
+                return assistant_tools.execute(
+                    name, args, allowed_roots=extra_roots, exact_paths=info["paths"]
+                ), False
+            if decision == "folder":
+                with self.lock:
+                    extra_roots = tuple(self._extra_roots)
+                self.emit("tool", assistant_tools.action_label(name, args))
+                return assistant_tools.execute(name, args, allowed_roots=extra_roots), False
+        if cancel_event.is_set():
+            return None, True
+        with self.lock:
+            if self._active_req != req_id:
+                return None, True
+        self.emit("tool", assistant_tools.action_label(name, args))
+        return assistant_tools.execute(name, args, allowed_roots=extra_roots), False
+
     def _stream_answer(
         self,
         req_id: int,
@@ -1554,6 +1698,7 @@ class VoiceAssistantController:
         final = None
         err = None
         started = False
+        denied_paths: set[str] = set()
         web_context = ""
         if web_query:
             try:
@@ -1572,8 +1717,10 @@ class VoiceAssistantController:
                     self.mode = "thinking"
                 self.emit("mode", "thinking")
         if not cancel_event.is_set():
+            with self.lock:
+                extra_roots_snapshot = list(self._extra_roots)
             try:
-                local_context = assistant_tools.system_context()
+                local_context = assistant_tools.system_context(extra_roots=extra_roots_snapshot)
             except Exception as e:
                 local_context = (
                     f"Рабочая папка: {assistant_tools.workspace_dir()}. "
@@ -1685,21 +1832,25 @@ class VoiceAssistantController:
                         for tc in tool_calls:
                             if cancel_event.is_set():
                                 break
+                            with self.lock:
+                                if self._active_req != req_id:
+                                    return
                             fn = tc.get("function") if isinstance(tc, dict) else None
                             if not isinstance(fn, dict):
                                 fn = {}
                             name = str(fn.get("name") or "")
                             args = self._parse_tool_args(fn.get("arguments"))
-                            self.emit("tool", assistant_tools.action_label(name, args))
-                            result = assistant_tools.execute(name, args)
+                            result, cancelled = self._execute_tool(
+                                req_id, cancel_event, name, args, denied_paths, started
+                            )
+                            if cancelled or cancel_event.is_set():
+                                break
                             if TOOL_DEBUG:
                                 print(
                                     f"[tool] {name} args={json.dumps(args, ensure_ascii=False)} "
                                     f"-> {result[:500]}",
                                     file=sys.stderr, flush=True,
                                 )
-                            if cancel_event.is_set():
-                                break
                             working.append({
                                 "role": "tool",
                                 "tool_name": name,
@@ -1795,6 +1946,8 @@ class _HookHandler(BaseHTTPRequestHandler):
                     "web_enabled": c.web_enabled, "web_available": c.web_available,
                     "workspace": assistant_tools.workspace_dir(),
                     "chat_id": c.chat_id,
+                    "permission": copy.deepcopy(c._pending_perm["payload"]) if c._pending_perm else None,
+                    "allowed_folders": list(c._extra_roots),
                 }
             state["speaking"] = c.speaker.is_speaking()
             self._send(200, state)
@@ -1857,6 +2010,14 @@ class _HookHandler(BaseHTTPRequestHandler):
                 self._send(200 if ok else 404, {"ok": ok, "chat_id": c.chat_id})
             else:
                 self._send(404, {"ok": False})
+        elif self.path.startswith("/api/permission"):
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                data = {}
+            decision = data.get("decision", data.get("allow", "deny"))
+            ok = c.resolve_permission(data.get("id"), decision)
+            self._send(200 if ok else 409, {"ok": ok})
         elif self.path.startswith("/api/tts"):
             try:
                 data = json.loads(body.decode("utf-8") or "{}")

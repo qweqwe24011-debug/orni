@@ -37,6 +37,7 @@ CAPTIONS = {
     "waiting": "Распознаю речь…",
     "searching": "Ищу в интернете…",
     "thinking": "Думаю…",
+    "permission": "Нужно разрешение — выберите в окне",
     "answering": "Отвечаю… нажмите, чтобы остановить",
     "speaking": "Говорю… круг — перебить, Esc — замолчать",
 }
@@ -46,6 +47,7 @@ CAPTION_COLORS = {
     "waiting": AMBER,
     "searching": "#8cc4ff",
     "thinking": "#b3a7ff",
+    "permission": AMBER,
     "answering": "#6fe6d8",
     "speaking": "#6fe6d8",
 }
@@ -125,6 +127,51 @@ label.tool-status {
     font-size: 11px;
     color: #8cc4ff;
     margin-bottom: 2px;
+}
+box.permission-card {
+    background-color: #1a1710;
+    border: 1px solid #4a3a1d;
+    border-radius: 12px;
+    padding: 7px 11px;
+}
+label.permission-title {
+    font-family: "Fira Sans", "Noto Sans", sans-serif;
+    font-size: 8.6px;
+    font-weight: bold;
+    color: #ffb547;
+    letter-spacing: 1px;
+}
+label.permission-text {
+    font-family: "Fira Sans", "Noto Sans", sans-serif;
+    font-size: 11.5px;
+    color: #e8edf6;
+}
+button.ghost.perm-allow {
+    color: #6fe6d8;
+    border-color: #27504d;
+}
+button.ghost.perm-allow:hover {
+    color: #a5fff3;
+    border-color: #3b7a75;
+    background-color: #122321;
+}
+button.ghost.perm-folder {
+    color: #b3c9ff;
+    border-color: #2d3d5e;
+}
+button.ghost.perm-folder:hover {
+    color: #dbe6ff;
+    border-color: #455c8c;
+    background-color: #141b2a;
+}
+button.ghost.perm-deny {
+    color: #ff8d85;
+    border-color: #4a2727;
+}
+button.ghost.perm-deny:hover {
+    color: #ffb3ad;
+    border-color: #703b3b;
+    background-color: #241416;
 }
 box.sidebar {
     background-color: #0a0c11;
@@ -287,6 +334,7 @@ class CircleButton(Gtk.DrawingArea):
         "waiting": ("#ffc766", "#e08a16", "#ffd99a", (1.0, 1.0, 1.0)),
         "searching": ("#7cb7ff", "#2f6fd6", "#a9d1ff", (1.0, 1.0, 1.0)),
         "thinking": ("#9787ff", "#5a45e6", "#bdb1ff", (1.0, 1.0, 1.0)),
+        "permission": ("#ffc766", "#c97a10", "#ffd99a", (1.0, 1.0, 1.0)),
         "answering": ("#3edcc8", "#0d9a8a", "#8bf2e5", (1.0, 1.0, 1.0)),
     }
 
@@ -415,7 +463,7 @@ class CircleButton(Gtk.DrawingArea):
         cr.stroke()
 
         # вращающийся индикатор ожидания/раздумий
-        if self.mode in ("waiting", "searching", "thinking"):
+        if self.mode in ("waiting", "searching", "thinking", "permission"):
             ring_r = R + 12
             cr.set_line_width(4.0)
             cr.set_source_rgba(1, 1, 1, 0.09)
@@ -633,6 +681,7 @@ class ThoughtPanel:
 
     def __init__(self):
         self._open = True
+        self._suspended = False
         self._latest = ""
         self._consumed = 0
         self._scheduled = None
@@ -688,7 +737,14 @@ class ThoughtPanel:
             self._scheduled = None
 
     def _update_visibility(self):
-        self.revealer.set_reveal_child(self._open and bool(self._latest.strip()))
+        self.revealer.set_reveal_child(
+            self._open and not self._suspended and bool(self._latest.strip())
+        )
+
+    def set_suspended(self, suspended: bool):
+        """Временно скрыть панель (например, пока показан запрос разрешения)."""
+        self._suspended = bool(suspended)
+        self._update_visibility()
 
     def start(self):
         self._cancel_timer()
@@ -1055,6 +1111,7 @@ class AssistantWindow(Gtk.Window):
         self.context_max = NUM_CTX
         self.chats: list[dict] = []
         self.active_chat_id: str | None = None
+        self.permission_id: int | None = None
 
         outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         self.add(outer)
@@ -1193,6 +1250,60 @@ class AssistantWindow(Gtk.Window):
         center.pack_start(self.notice, False, False, 0)
         root.pack_start(center, False, False, 0)
 
+        # ---- запрос разрешения на доступ к другим папкам
+        self.permission_revealer = Gtk.Revealer()
+        self.permission_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.permission_revealer.set_transition_duration(140)
+        self.permission_revealer.set_reveal_child(False)
+        self.permission_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        self.permission_card.get_style_context().add_class("permission-card")
+        perm_title = Gtk.Label(label="НУЖНО РАЗРЕШЕНИЕ")
+        perm_title.set_halign(Gtk.Align.START)
+        perm_title.get_style_context().add_class("permission-title")
+        self.permission_card.pack_start(perm_title, False, False, 0)
+        self.permission_text = Gtk.Label()
+        self.permission_text.set_use_markup(True)
+        self.permission_text.set_halign(Gtk.Align.START)
+        self.permission_text.set_xalign(0.0)
+        self.permission_text.set_line_wrap(True)
+        self.permission_text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.permission_text.set_max_width_chars(66)
+        self.permission_text.set_justify(Gtk.Justification.LEFT)
+        self.permission_text.get_style_context().add_class("permission-text")
+        self.permission_card.pack_start(self.permission_text, False, False, 0)
+        perm_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        perm_btns.set_halign(Gtk.Align.END)
+        self.perm_allow_btn = Gtk.Button(label="Разрешить")
+        self.perm_allow_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.perm_allow_btn.set_can_focus(False)
+        self.perm_allow_btn.set_tooltip_text("Разрешить только это действие (один раз)")
+        self.perm_allow_btn.get_style_context().add_class("ghost")
+        self.perm_allow_btn.get_style_context().add_class("perm-allow")
+        self.perm_allow_btn.connect("clicked", self._on_permission_clicked, "once")
+        self.perm_folder_btn = Gtk.Button(label="Разрешить папку")
+        self.perm_folder_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.perm_folder_btn.set_can_focus(False)
+        self.perm_folder_btn.get_style_context().add_class("ghost")
+        self.perm_folder_btn.get_style_context().add_class("perm-folder")
+        self.perm_folder_btn.connect("clicked", self._on_permission_clicked, "folder")
+        self.perm_folder_btn.set_no_show_all(True)
+        self.perm_folder_btn.hide()
+        self.perm_deny_btn = Gtk.Button(label="Запретить")
+        self.perm_deny_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.perm_deny_btn.set_can_focus(False)
+        self.perm_deny_btn.set_tooltip_text(
+            "Запретить доступ; ассистент сообщит, что не может выполнить действие"
+        )
+        self.perm_deny_btn.get_style_context().add_class("ghost")
+        self.perm_deny_btn.get_style_context().add_class("perm-deny")
+        self.perm_deny_btn.connect("clicked", self._on_permission_clicked, "deny")
+        perm_btns.pack_start(self.perm_allow_btn, False, False, 0)
+        perm_btns.pack_start(self.perm_folder_btn, False, False, 0)
+        perm_btns.pack_start(self.perm_deny_btn, False, False, 0)
+        self.permission_card.pack_start(perm_btns, False, False, 0)
+        self.permission_revealer.add(self.permission_card)
+        root.pack_start(self.permission_revealer, False, False, 0)
+
         # ---- панель размышлений (видна, пока модель думает, и остаётся до нового вопроса)
         self.thought_panel = ThoughtPanel()
         root.pack_start(self.thought_panel.revealer, False, False, 0)
@@ -1292,6 +1403,7 @@ class AssistantWindow(Gtk.Window):
     def load_chat(self, chat: dict):
         self.active_chat_id = chat.get("id") or self.active_chat_id
         self._show_notice(None)
+        self._show_permission(None)
         self.thought_panel.clear()
         self.answer.load_chat(chat.get("messages") or [])
         if self.chats:
@@ -1336,6 +1448,53 @@ class AssistantWindow(Gtk.Window):
         else:
             self.thoughts_btn.set_label("Мысли: выкл")
             ctx.remove_class("thoughts-on")
+
+    def _show_permission(self, info: dict | None):
+        if not info:
+            self.permission_id = None
+            self.permission_revealer.set_reveal_child(False)
+            self.thought_panel.set_suspended(False)
+            return
+        self.permission_id = info.get("id")
+        action = str(info.get("action") or "Доступ к файлам")
+        action = action[:1].upper() + action[1:]
+        paths = [str(p) for p in (info.get("paths") or []) if p]
+        folders = [str(f) for f in (info.get("folders") or []) if f]
+        can_folder = bool(info.get("can_grant_folder")) and bool(folders)
+        lines = [
+            f'<span foreground="#ffd79a" weight="bold">{GLib.markup_escape_text(action)}</span>'
+        ]
+        for p in paths:
+            lines.append(
+                '<span foreground="#ffe9c7" font_family="Fira Mono" size="smaller">'
+                f'{GLib.markup_escape_text(p)}</span>'
+            )
+        if can_folder:
+            lines.append(
+                '<span foreground="#8b95a9" size="smaller">Папка до конца диалога: '
+                f'{GLib.markup_escape_text(", ".join(folders))}</span>'
+            )
+        self.permission_text.set_markup("\n".join(lines))
+        self.permission_text.set_tooltip_text(action + "\n" + "\n".join(paths))
+        if can_folder:
+            self.perm_folder_btn.set_tooltip_text(
+                "Разрешить доступ ко всей папке (и вложенным) до конца текущего диалога:\n"
+                + "\n".join(folders)
+            )
+            self.perm_folder_btn.set_no_show_all(False)
+            self.perm_folder_btn.show()
+        else:
+            self.perm_folder_btn.hide()
+            self.perm_folder_btn.set_no_show_all(True)
+        self.thought_panel.set_suspended(True)
+        self.permission_revealer.set_reveal_child(True)
+
+    def _on_permission_clicked(self, _btn, decision: str):
+        pid = self.permission_id
+        if pid is None or self.controller is None:
+            return
+        if self.controller.resolve_permission(pid, decision):
+            self._show_permission(None)
 
     def _show_tool(self, message: str | None):
         if message:
@@ -1396,12 +1555,14 @@ class AssistantWindow(Gtk.Window):
     # ----------------------------------------------------- события бэкенда
     def handle_event(self, event: str, payload) -> bool:
         if event == "mode":
+            prev_mode = self.mode
             self.mode = payload
             self.circle.set_mode(payload)
-            if payload == "thinking":
+            if payload == "thinking" and prev_mode != "permission":
                 self.thought_panel.start()  # убрать статус веб-поиска перед мыслями
             if payload == "idle":
                 self._show_tool(None)
+                self._show_permission(None)
             self._update_caption()
         elif event == "rec_source":
             self.rec_source = payload
@@ -1413,10 +1574,17 @@ class AssistantWindow(Gtk.Window):
         elif event == "user_text":
             self._show_notice(None)
             self._show_tool(None)
+            self._show_permission(None)
             self.thought_panel.start()
             self.answer.on_user_text(payload)
         elif event == "tool":
             self._show_tool(str(payload) if payload else None)
+        elif event == "permission_request":
+            if isinstance(payload, dict):
+                self._show_permission(payload)
+        elif event == "permission_closed":
+            if payload is None or str(payload) == str(self.permission_id):
+                self._show_permission(None)
         elif event == "web_query":
             self.thought_panel.start()
             self.thought_panel.feed(f"Веб-поиск: {payload}")
@@ -1427,9 +1595,11 @@ class AssistantWindow(Gtk.Window):
             self.answer.on_answer_delta(payload)
         elif event == "answer_done":
             self._show_tool(None)
+            self._show_permission(None)
             self.answer.on_answer_done(payload)
         elif event == "error":
             self._show_tool(None)
+            self._show_permission(None)
             self.answer.show_error(payload)
         elif event == "context":
             used, maximum = payload
@@ -1437,6 +1607,7 @@ class AssistantWindow(Gtk.Window):
         elif event == "reset":
             self._show_notice(None)
             self._show_tool(None)
+            self._show_permission(None)
             self.thought_panel.clear()
             self.answer.clear_all()
             self._set_context(0, self.context_max)
