@@ -1295,7 +1295,13 @@ class AssistantWindow(Gtk.Window):
         self.permission_text.set_max_width_chars(66)
         self.permission_text.set_justify(Gtk.Justification.LEFT)
         self.permission_text.get_style_context().add_class("permission-text")
-        self.permission_card.pack_start(self.permission_text, False, False, 0)
+        self.permission_scroll = Gtk.ScrolledWindow()
+        self.permission_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.permission_scroll.set_overlay_scrolling(True)
+        self.permission_scroll.set_propagate_natural_height(True)
+        self.permission_scroll.set_max_content_height(132)
+        self.permission_scroll.add(self.permission_text)
+        self.permission_card.pack_start(self.permission_scroll, False, False, 0)
         perm_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         perm_btns.set_halign(Gtk.Align.END)
         self.perm_allow_btn = Gtk.Button(label="Разрешить")
@@ -1491,12 +1497,23 @@ class AssistantWindow(Gtk.Window):
             f'<span foreground="#ffd79a" weight="bold">{GLib.markup_escape_text(action)}</span>'
         ]
         if command:
-            cmd_disp = command if len(command) <= 500 else command[:500].rstrip() + "…"
+            cmd_disp, truncated = self._preview_command(command)
             lines.append(
                 '<span foreground="#ffe9c7" font_family="Fira Mono" size="smaller">'
                 f'{GLib.markup_escape_text(cmd_disp)}</span>'
             )
-        for p in paths:
+            if truncated:
+                lines.append(
+                    '<span foreground="#8b95a9" size="smaller">'
+                    'Полный текст — в подсказке при наведении</span>'
+                )
+        for i, p in enumerate(paths):
+            if i >= 4:
+                lines.append(
+                    '<span foreground="#8b95a9" size="smaller">'
+                    f'… и ещё {len(paths) - i} пут.</span>'
+                )
+                break
             lines.append(
                 '<span foreground="#ffe9c7" font_family="Fira Mono" size="smaller">'
                 f'{GLib.markup_escape_text(p)}</span>'
@@ -1524,6 +1541,29 @@ class AssistantWindow(Gtk.Window):
             self.perm_folder_btn.set_no_show_all(True)
         self.thought_panel.set_suspended(True)
         self.permission_revealer.set_reveal_child(True)
+
+    @staticmethod
+    def _preview_command(command: str, max_lines: int = 4, max_chars: int = 360):
+        raw_lines = command.strip().splitlines()
+        shown = []
+        total = 0
+        cut_line = False
+        for line in raw_lines:
+            if len(shown) >= max_lines:
+                break
+            line = line.rstrip()
+            if len(line) > 160:
+                line = line[:160].rstrip() + "…"
+                cut_line = True
+            if total + len(line) + 1 > max_chars:
+                break
+            shown.append(line)
+            total += len(line) + 1
+        text = "\n".join(shown)
+        truncated = len(shown) < len(raw_lines) or cut_line
+        if truncated:
+            text += "\n…"
+        return text, truncated
 
     def _on_permission_clicked(self, _btn, decision: str):
         pid = self.permission_id
@@ -1618,6 +1658,7 @@ class AssistantWindow(Gtk.Window):
         elif event == "permission_request":
             if isinstance(payload, dict):
                 self._show_permission(payload)
+                self.present()
         elif event == "permission_closed":
             if payload is None or str(payload) == str(self.permission_id):
                 self._show_permission(None)
