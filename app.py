@@ -43,6 +43,8 @@ def main() -> int:
     win.controller = controller
     win.tts_enabled = controller.tts_enabled
     win._update_tts_button()
+    win.web_enabled = controller.web_enabled
+    win._update_web_button()
     win.set_chats({"chats": controller.chat_list(), "active": controller.chat_id})
     win.load_chat(controller.current_chat())
     win._set_context(controller.context_used, NUM_CTX)

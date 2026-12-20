@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GTK3-интерфейс голосового ассистента: окно 780×560.
+"""GTK3-интерфейс голосового ассистента: окно 860×560.
 
 Слева — история чатов, сверху справа — занятость контекста, в центре — круглая
 кнопка записи, под ней — панель размышлений и блок с вопросом и ответом модели.
@@ -35,6 +35,7 @@ CAPTIONS = {
     "recording": "Идёт запись… нажмите, чтобы остановить",
     "recording_wake": "Слушаю вопрос…",
     "waiting": "Распознаю речь…",
+    "searching": "Ищу в интернете…",
     "thinking": "Думаю…",
     "answering": "Отвечаю… нажмите, чтобы остановить",
     "speaking": "Говорю… круг — перебить, Esc — замолчать",
@@ -43,6 +44,7 @@ CAPTION_COLORS = {
     "idle": TEXT_DIM,
     "recording": "#ff9a90",
     "waiting": AMBER,
+    "searching": "#8cc4ff",
     "thinking": "#b3a7ff",
     "answering": "#6fe6d8",
     "speaking": "#6fe6d8",
@@ -86,6 +88,10 @@ button.ghost.tts-on {
 button.ghost.thoughts-on {
     color: #b3a7ff;
     border-color: #39346a;
+}
+button.ghost.web-on {
+    color: #8cc4ff;
+    border-color: #29466e;
 }
 label.thought-title {
     font-family: "Fira Sans", "Noto Sans", sans-serif;
@@ -273,6 +279,7 @@ class CircleButton(Gtk.DrawingArea):
         "idle": ("#34405a", "#1d2432", "#3d4a66", (0.91, 0.93, 0.97)),
         "recording": ("#ff8072", "#d53024", "#ffa79d", (1.0, 1.0, 1.0)),
         "waiting": ("#ffc766", "#e08a16", "#ffd99a", (1.0, 1.0, 1.0)),
+        "searching": ("#7cb7ff", "#2f6fd6", "#a9d1ff", (1.0, 1.0, 1.0)),
         "thinking": ("#9787ff", "#5a45e6", "#bdb1ff", (1.0, 1.0, 1.0)),
         "answering": ("#3edcc8", "#0d9a8a", "#8bf2e5", (1.0, 1.0, 1.0)),
     }
@@ -402,7 +409,7 @@ class CircleButton(Gtk.DrawingArea):
         cr.stroke()
 
         # вращающийся индикатор ожидания/раздумий
-        if self.mode in ("waiting", "thinking"):
+        if self.mode in ("waiting", "searching", "thinking"):
             ring_r = R + 12
             cr.set_line_width(4.0)
             cr.set_source_rgba(1, 1, 1, 0.09)
@@ -509,6 +516,10 @@ class MarkdownRenderer:
         tag("bullet", foreground=ACCENT, weight=Pango.Weight.BOLD)
         tag("gap", size_points=5.0)
         tag("muted", foreground="#74809a", size_points=11.5)
+        tag("src_title", foreground="#8cc4ff", weight=Pango.Weight.BOLD, size_points=8.4,
+            pixels_above=6, pixels_below=2)
+        tag("src_item", foreground="#aab4c8", size_points=10.2)
+        tag("src_url", foreground="#6c7890", size_points=9.2, pixels_below=3)
         tag("cursor", foreground=ACCENT, weight=Pango.Weight.BOLD, size_points=12.0)
         tag("placeholder_title", foreground="#b4bdd0", weight=Pango.Weight.BOLD, size_points=13.0)
         tag("error_title", foreground="#ff7b72", weight=Pango.Weight.BOLD, size_points=10.0,
@@ -801,7 +812,19 @@ class AnswerView:
     def clear_all(self):
         self.show_placeholder()
 
-    def _insert_turn(self, user: str, assistant: str | None):
+    def _render_sources(self, sources: list | None):
+        items = [s for s in (sources or []) if isinstance(s, dict) and s.get("url")]
+        if not items:
+            return
+        md = self.md
+        md._insert("ИСТОЧНИКИ\n", "src_title")
+        for i, src in enumerate(items[:8], 1):
+            title = " ".join(str(src.get("title") or "").split()) or str(src["url"])
+            url = str(src.get("url") or "")
+            md._insert(f"{i}. {title}\n", "src_item")
+            md._insert(f"{url}\n", "src_url")
+
+    def _insert_turn(self, user: str, assistant: str | None, sources: list | None = None):
         md = self.md
         if not self.has_content:
             md.clear()
@@ -813,6 +836,7 @@ class AnswerView:
         md._insert("ОТВЕТ\n", "role")
         if assistant:
             md.render(assistant)
+            self._render_sources(sources)
         else:
             md._insert("…\n", "muted")
 
@@ -836,7 +860,7 @@ class AnswerView:
                     any_turn = True
                 pending_user = content
             elif role == "assistant":
-                self._insert_turn(pending_user or "", content)
+                self._insert_turn(pending_user or "", content, m.get("sources"))
                 pending_user = None
                 any_turn = True
         if pending_user is not None:
@@ -982,6 +1006,8 @@ class AnswerView:
             self._finish_stream()
             if payload.get("stopped") and not text.strip():
                 self.md._insert("Ответ остановлен.\n", "muted")
+            elif payload.get("sources"):
+                self._render_sources(payload.get("sources"))
         self._scroll_to_bottom()
 
     def show_error(self, message: str):
@@ -1020,7 +1046,7 @@ class AssistantWindow(Gtk.Window):
     def __init__(self):
         super().__init__(title="Голосовой ассистент")
         self.get_style_context().add_class("assistant-window")
-        self.set_default_size(780, 560)
+        self.set_default_size(860, 560)
         self.set_resizable(False)
         self.set_position(Gtk.WindowPosition.CENTER)
         try:
@@ -1033,6 +1059,7 @@ class AssistantWindow(Gtk.Window):
         self.mode = "idle"
         self.rec_source: str | None = None
         self.tts_enabled = True
+        self.web_enabled = False
         self.speaking = False
         self.thoughts_open = True
         self._rctrl_down = False
@@ -1114,6 +1141,19 @@ class AssistantWindow(Gtk.Window):
         self.thoughts_btn.connect("clicked", self._on_thoughts_clicked)
         topbar.pack_start(self.thoughts_btn, False, False, 0)
         self._update_thoughts_button()
+
+        self.web_btn = Gtk.Button(label="Веб: выкл")
+        self.web_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.web_btn.set_can_focus(False)
+        self.web_btn.set_valign(Gtk.Align.CENTER)
+        self.web_btn.set_tooltip_text(
+            "Искать в интернете перед каждым ответом (web-search-plus-mcp)\n"
+            "Запрос уходит во внешний поисковый сервис; источники показываются под ответом"
+        )
+        self.web_btn.get_style_context().add_class("ghost")
+        self.web_btn.connect("clicked", self._on_web_clicked)
+        topbar.pack_start(self.web_btn, False, False, 0)
+        self._update_web_button()
 
         ctx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         ctx_box.set_valign(Gtk.Align.CENTER)
@@ -1274,6 +1314,19 @@ class AssistantWindow(Gtk.Window):
             self.tts_btn.set_label("Озвучка: выкл")
             ctx.remove_class("tts-on")
 
+    def _on_web_clicked(self, *_):
+        if self.controller is not None:
+            self.controller.set_web_enabled(not self.web_enabled)
+
+    def _update_web_button(self):
+        ctx = self.web_btn.get_style_context()
+        if self.web_enabled:
+            self.web_btn.set_label("Веб: вкл")
+            ctx.add_class("web-on")
+        else:
+            self.web_btn.set_label("Веб: выкл")
+            ctx.remove_class("web-on")
+
     def _on_thoughts_clicked(self, *_):
         self.thoughts_open = not self.thoughts_open
         self.thought_panel.set_open(self.thoughts_open)
@@ -1340,6 +1393,8 @@ class AssistantWindow(Gtk.Window):
         if event == "mode":
             self.mode = payload
             self.circle.set_mode(payload)
+            if payload == "thinking":
+                self.thought_panel.start()  # убрать статус веб-поиска перед мыслями
             self._update_caption()
         elif event == "rec_source":
             self.rec_source = payload
@@ -1352,6 +1407,9 @@ class AssistantWindow(Gtk.Window):
             self._show_notice(None)
             self.thought_panel.start()
             self.answer.on_user_text(payload)
+        elif event == "web_query":
+            self.thought_panel.start()
+            self.thought_panel.feed(f"Веб-поиск: {payload}")
         elif event == "thinking_delta":
             self.thought_panel.feed(payload)
         elif event == "answer_delta":
@@ -1375,6 +1433,13 @@ class AssistantWindow(Gtk.Window):
             self.tts_enabled = bool(payload)
             self._update_tts_button()
             if self.tts_enabled:
+                self._show_notice(None)
+        elif event == "web":
+            self.web_enabled = bool(payload)
+            self._update_web_button()
+            if self.web_enabled:
+                self._show_notice("Веб-поиск включён: запросы уходят в интернет")
+            else:
                 self._show_notice(None)
         elif event == "notice":
             self._show_notice(str(payload))

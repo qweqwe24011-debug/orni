@@ -38,7 +38,22 @@ def _clean_chat(raw) -> dict | None:
         role = m.get("role")
         content = m.get("content")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            messages.append({"role": role, "content": content})
+            item = {"role": role, "content": content}
+            if role == "assistant":
+                srcs = []
+                for src in m.get("sources") or []:
+                    if not isinstance(src, dict):
+                        continue
+                    url = str(src.get("url") or "").strip()
+                    if not url:
+                        continue
+                    srcs.append({
+                        "title": str(src.get("title") or url).strip()[:200],
+                        "url": url[:500],
+                    })
+                if srcs:
+                    item["sources"] = srcs[:8]
+            messages.append(item)
     try:
         created = float(raw.get("created_at") or time.time())
         updated = float(raw.get("updated_at") or created)

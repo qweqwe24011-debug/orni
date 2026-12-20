@@ -1,6 +1,7 @@
 #!/bin/bash
 # Установка/настройка голосового ассистента (локально, без root):
-# Handy + GigaAM v3 (распознавание речи) и Piper + голос Ирина (озвучка ответов).
+# Handy + GigaAM v3 (распознавание речи), Piper + голос Ирина (озвучка ответов),
+# web-search-plus-mcp (веб-поиск).
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -12,7 +13,7 @@ MODEL_URL="https://huggingface.co/handy-computer/gigaam-v3-e2e-rnnt-gguf/resolve
 MODEL_SHA="78d63b47723b7f8d78c6113a6ef983b5a86e2a86f6c273e1f5cb6967b1c4467a"
 MODEL_ID="handy-computer/gigaam-v3-e2e-rnnt-gguf/gigaam-v3-e2e-rnnt-Q8_0.gguf"
 
-echo "==> 1/7 Handy"
+echo "==> 1/8 Handy"
 mkdir -p "$HANDY_DIR" "$HANDY_BIN_DIR"
 if [ ! -x "$HANDY_DIR/usr/bin/handy" ]; then
     echo "    скачиваю Handy 0.10.3..."
@@ -54,7 +55,7 @@ if ! python3 -c "import sys; sys.path.insert(0, '$HOME/.local/opt/pyoverlay'); i
     rm -rf "$tmp"
 fi
 
-echo "==> 2/7 Модель GigaAM v3 E2E-RNN-T (Q8_0)"
+echo "==> 2/8 Модель GigaAM v3 E2E-RNN-T (Q8_0)"
 mkdir -p "$APP_DATA/models" "$APP_DATA/hooks"
 if [ ! -f "$MODEL_FILE" ]; then
     echo "    скачиваю gigaam-v3-e2e-rnnt-Q8_0.gguf (~261 МБ)..."
@@ -69,7 +70,7 @@ if ! echo "$MODEL_SHA  $MODEL_FILE" | sha256sum -c --status 2>/dev/null; then
     echo "$MODEL_SHA  $MODEL_FILE" | sha256sum -c --
 fi
 
-echo "==> 3/7 Настройки Handy"
+echo "==> 3/8 Настройки Handy"
 if [ ! -f "$APP_DATA/settings_store.json" ]; then
     # первый запуск создаёт дефолтный settings_store.json
     "$HANDY_BIN_DIR/handy" --start-hidden >/dev/null 2>&1 &
@@ -99,7 +100,7 @@ s.update({
 json.dump(d, open(path, "w"), ensure_ascii=False, indent=2)
 PY
 
-echo "==> 4/7 Озвучка Piper + голос Ирина"
+echo "==> 4/8 Озвучка Piper + голос Ирина"
 PIPER_VENV="$HOME/.local/opt/piper-venv"
 VOICES_DIR="$HOME/.local/share/piper-voices"
 VOICE_NAME="ru_RU-irina-medium"
@@ -136,12 +137,31 @@ if ! printf "Проверка.\n" | "$HANDY_BIN_DIR/piper" -m "$VOICE_ONNX" -f /
     echo "    ВНИМАНИЕ: проверка синтеза Piper не прошла"
 fi
 
-echo "==> 5/7 Хук транскрипции"
+echo "==> 5/8 Веб-поиск web-search-plus-mcp"
+WEB_MCP_BIN="$HANDY_BIN_DIR/web-search-plus-mcp"
+if [ ! -x "$WEB_MCP_BIN" ]; then
+    if [ -x "$HOME/.local/bin/uv" ]; then
+        echo "    ставлю web-search-plus-mcp (uv tool)..."
+        "$HOME/.local/bin/uv" tool install -q web-search-plus-mcp || \
+            echo "    ВНИМАНИЕ: не удалось установить web-search-plus-mcp"
+    else
+        echo "    ВНИМАНИЕ: uv не найден — веб-поиск будет недоступен"
+    fi
+fi
+if [ -x "$WEB_MCP_BIN" ]; then
+    if ! KEENABLE_ALLOW_PUBLIC=1 "$WEB_MCP_BIN" status >/dev/null 2>&1; then
+        echo "    ВНИМАНИЕ: проверка web-search-plus-mcp не прошла"
+    fi
+else
+    echo "    ВНИМАНИЕ: web-search-plus-mcp не установлен — кнопка «Веб» будет отвечать ошибкой"
+fi
+
+echo "==> 6/8 Хук транскрипции"
 cp "$PROJECT_DIR/hooks/transcription" "$APP_DATA/hooks/transcription"
 chmod +x "$APP_DATA/hooks/transcription" "$PROJECT_DIR/hooks/transcription" \
     "$PROJECT_DIR/run.sh" "$PROJECT_DIR/app.py" "$PROJECT_DIR/rctrl-toggle.sh"
 
-echo "==> 6/7 Ярлык в меню приложений"
+echo "==> 7/8 Ярлык в меню приложений"
 mkdir -p "$HOME/.local/share/applications"
 cat > "$HOME/.local/share/applications/voice-assistant.desktop" <<DESK
 [Desktop Entry]
@@ -156,7 +176,7 @@ StartupWMClass=voice-assistant
 DESK
 chmod +x "$HOME/.local/share/applications/voice-assistant.desktop" 2>/dev/null || true
 
-echo "==> 7/7 Глобальный правый Ctrl (COSMIC)"
+echo "==> 8/8 Глобальный правый Ctrl (COSMIC)"
 SHORTCUTS_DIR="$HOME/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1"
 if [ -d "$SHORTCUTS_DIR" ]; then
     python3 - "$SHORTCUTS_DIR/custom" "$PROJECT_DIR/rctrl-toggle.sh" <<'PY'

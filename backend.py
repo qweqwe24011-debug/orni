@@ -28,6 +28,7 @@ import urllib.request
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import web_tool
 from chat_store import ChatStore, new_chat as new_blank_chat
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
@@ -35,6 +36,13 @@ MODEL = os.environ.get("OLLAMA_MODEL", "ornith-1.5:9b")
 NUM_CTX = int(os.environ.get("VOICE_ASSISTANT_NUM_CTX", "4096"))
 PORT = int(os.environ.get("VOICE_ASSISTANT_PORT", "8765"))
 THINK = os.environ.get("VOICE_ASSISTANT_THINK", "1").lower() in ("1", "true", "yes", "on")
+# ---------------------------------------------------------- веб-поиск (MCP)
+WEB_ENABLED_DEFAULT = os.environ.get("VOICE_ASSISTANT_WEB", "0").lower() in ("1", "true", "yes", "on")
+WEB_SEARCH_COUNT = max(1, min(int(os.environ.get("VOICE_ASSISTANT_WEB_COUNT", "5")), 10))
+WEB_EXTRACT_COUNT = max(0, min(int(os.environ.get("VOICE_ASSISTANT_WEB_EXTRACT", "0")), 3))
+WEB_SEARCH_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_WEB_TIMEOUT", "25"))
+WEB_EXTRACT_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_WEB_EXTRACT_TIMEOUT", "30"))
+WEB_CONTEXT_CHARS = max(800, int(os.environ.get("VOICE_ASSISTANT_WEB_CONTEXT_CHARS", "3600")))
 SYSTEM_PROMPT = os.environ.get(
     "VOICE_ASSISTANT_SYSTEM",
     "Ты голосовой ассистент орнит . Отвечай кратко и по делу на русском языке, "
@@ -81,18 +89,18 @@ SETTINGS_FILE = os.environ.get(
 )
 
 
-def _load_tts_enabled() -> bool:
+def _load_bool_setting(key: str, default: bool) -> bool:
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
-            v = json.load(f).get("tts_enabled")
+            v = json.load(f).get(key)
         if isinstance(v, bool):
             return v
     except Exception:
         pass
-    return TTS_ENABLED_DEFAULT
+    return default
 
 
-def _save_tts_enabled(enabled: bool):
+def _save_setting(key: str, value):
     try:
         os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
         data = {}
@@ -103,13 +111,29 @@ def _save_tts_enabled(enabled: bool):
                 data = loaded
         except Exception:
             pass
-        data["tts_enabled"] = bool(enabled)
+        data[key] = value
         tmp = SETTINGS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, SETTINGS_FILE)
     except Exception:
         pass
+
+
+def _load_tts_enabled() -> bool:
+    return _load_bool_setting("tts_enabled", TTS_ENABLED_DEFAULT)
+
+
+def _save_tts_enabled(enabled: bool):
+    _save_setting("tts_enabled", bool(enabled))
+
+
+def _load_web_enabled() -> bool:
+    return _load_bool_setting("web_enabled", WEB_ENABLED_DEFAULT)
+
+
+def _save_web_enabled(enabled: bool):
+    _save_setting("web_enabled", bool(enabled))
 
 # ------------------------------------------------------------ аудио/VAD
 SAMPLE_RATE = 16000
@@ -849,7 +873,7 @@ class AudioListener:
 class VoiceAssistantController:
     """Состояние диалога, голосовая активация, запись и потоковая генерация Ollama."""
 
-    MODES = ("idle", "recording", "waiting", "thinking", "answering")
+    MODES = ("idle", "recording", "waiting", "searching", "thinking", "answering")
 
     def __init__(self, emit):
         self.emit = emit  # emit(event: str, payload) — потокобезопасно (GLib.idle_add)
@@ -879,6 +903,8 @@ class VoiceAssistantController:
         self._last_rctrl_toggle = 0.0
 
         self.tts_enabled = _load_tts_enabled()
+        self.web_enabled = _load_web_enabled()
+        self.web_available = web_tool.available()
         self.speaker = AnswerSpeaker(self)
         self.listener = AudioListener(self)
         if not (os.path.isfile(HANDY_BIN) and os.access(HANDY_BIN, os.X_OK)):
@@ -895,7 +921,12 @@ class VoiceAssistantController:
 
     def _persist_active_locked(self):
         """Сохранить текущий диалог в хранилище (вызывать под self.lock)."""
-        msgs = [{"role": m["role"], "content": m["content"]} for m in self.messages]
+        msgs = []
+        for m in self.messages:
+            item = {"role": m["role"], "content": m["content"]}
+            if m.get("sources"):
+                item["sources"] = copy.deepcopy(m["sources"])
+            msgs.append(item)
         if not msgs:
             self.store.delete(self.chat_id)
             blank = new_blank_chat()
@@ -998,6 +1029,15 @@ class VoiceAssistantController:
             self.speaker.cancel()
         _save_tts_enabled(enabled)
         self.emit("tts", enabled)
+
+    def set_web_enabled(self, enabled: bool):
+        enabled = bool(enabled)
+        with self.lock:
+            if self.web_enabled == enabled:
+                return
+            self.web_enabled = enabled
+        _save_web_enabled(enabled)
+        self.emit("web", enabled)
 
     def stop_speaking(self):
         self.speaker.cancel()
@@ -1163,7 +1203,7 @@ class VoiceAssistantController:
 
     def _stop_generation(self):
         with self.lock:
-            if self.mode not in ("thinking", "answering"):
+            if self.mode not in ("searching", "thinking", "answering"):
                 return
             if self._cancel_event is not None:
                 self._cancel_event.set()
@@ -1224,7 +1264,7 @@ class VoiceAssistantController:
         with self.lock:
             self._wait_seq += 1  # гасим watchdog/ожидание
             old_resp = None
-            if self.mode in ("thinking", "answering"):
+            if self.mode in ("searching", "thinking", "answering"):
                 old_resp = self._abort_active_locked()
             self.rec_source = None
             self.messages.append({"role": "user", "content": text})
@@ -1233,9 +1273,10 @@ class VoiceAssistantController:
             self._active_req = req_id
             cancel = threading.Event()
             self._cancel_event = cancel
-            self.mode = "thinking"
+            web_query = text if self.web_enabled else None
+            self.mode = "searching" if web_query else "thinking"
             self._persist_active_locked()
-            snapshot = list(self.messages)
+            snapshot = [{"role": m["role"], "content": m["content"]} for m in self.messages]
         if old_resp is not None:
             try:
                 old_resp.close()
@@ -1244,10 +1285,14 @@ class VoiceAssistantController:
         self.emit("rec_source", None)
         self._emit_chats()
         self.emit("user_text", text)
-        self.emit("mode", "thinking")
+        if web_query:
+            self.emit("web_query", web_query)
+            self.emit("mode", "searching")
+        else:
+            self.emit("mode", "thinking")
         self.speaker.begin_answer()
         threading.Thread(
-            target=self._stream_answer, args=(req_id, snapshot, cancel), daemon=True
+            target=self._stream_answer, args=(req_id, snapshot, cancel, web_query), daemon=True
         ).start()
         return True
 
@@ -1264,84 +1309,179 @@ class VoiceAssistantController:
             return "Ollama недоступна. Проверьте, что служба ollama запущена."
         return f"Ошибка запроса к Ollama: {exc}"
 
-    def _stream_answer(self, req_id: int, messages: list[dict], cancel_event: threading.Event):
-        payload = {
-            "model": MODEL,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
-            "stream": True,
-            "think": THINK,
-            "options": {"num_ctx": NUM_CTX},
-        }
+    def _web_lookup(self, query: str, cancel_event: threading.Event) -> tuple[str, list[dict]]:
+        """Веб-поиск через web-search-plus-mcp: (контекст для модели, источники)."""
+        res = web_tool.search(
+            query,
+            count=WEB_SEARCH_COUNT,
+            timeout=WEB_SEARCH_TIMEOUT,
+            cancel_event=cancel_event,
+        )
+        results = res.get("results") or []
+        if not results:
+            return "", []
+        sources = [
+            {"title": r.get("title") or r.get("url") or "", "url": r.get("url") or ""}
+            for r in results
+            if r.get("url")
+        ]
+        pages: list[dict] = []
+        if WEB_EXTRACT_COUNT > 0:
+            try:
+                pages = web_tool.extract(
+                    [r["url"] for r in results[:WEB_EXTRACT_COUNT]],
+                    timeout=WEB_EXTRACT_TIMEOUT,
+                    cancel_event=cancel_event,
+                )
+            except web_tool.WebSearchCancelled:
+                raise
+            except Exception:
+                pages = []
+        now = time.strftime("%d.%m.%Y %H:%M")
+        lines = [
+            f"Актуальные результаты веб-поиска (получены {now}) по запросу: «{query[:300]}».",
+            "Опирайся на них, отвечая на последний вопрос пользователя. Не выдумывай факты и ссылки; "
+            "не пиши URL и списки источников в тексте ответа — источники показываются пользователю "
+            "отдельно. Если в результатах нет ответа, честно скажи об этом. Будь краток.",
+            "",
+        ]
+        budget = WEB_CONTEXT_CHARS
+        for i, r in enumerate(results[:6], 1):
+            if budget <= 0:
+                break
+            title = (r.get("title") or r.get("url") or "").strip()
+            snippet = (r.get("snippet") or "").strip()
+            if len(snippet) > 700:
+                snippet = snippet[:700].rstrip() + "…"
+            block = f"[{i}] {title}\nURL: {r['url']}\n{snippet}\n"
+            if len(block) > budget and budget > 200:
+                block = block[:budget].rstrip() + "…\n"
+            lines.append(block)
+            budget -= len(block)
+        for page in pages:
+            if budget <= 200:
+                break
+            content = (page.get("content") or "").strip()
+            if not content:
+                continue
+            limit = min(2200, budget)
+            if len(content) > limit:
+                content = content[:limit].rstrip() + "…"
+            lines.append(f"Страница {page.get('url') or ''}:\n{content}\n")
+            budget -= len(content)
+        return "\n".join(lines).strip(), sources
+
+    def _stream_answer(
+        self,
+        req_id: int,
+        messages: list[dict],
+        cancel_event: threading.Event,
+        web_query: str | None = None,
+    ):
         answer = ""
         thinking = ""
         final = None
         err = None
         started = False
-        try:
-            req = urllib.request.Request(
-                OLLAMA_URL + "/api/chat",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            resp = urllib.request.urlopen(req, timeout=600)
-            with self.lock:
-                if self._active_req != req_id or cancel_event.is_set():
-                    resp.close()
-                    return
-                self._resp = resp
+        sources: list[dict] = []
+        web_context = ""
+        if web_query:
             try:
-                for raw in resp:
-                    if cancel_event.is_set():
-                        break
-                    with self.lock:
-                        if self._active_req != req_id:
-                            return
-                    raw = raw.strip()
-                    if not raw:
-                        continue
-                    try:
-                        chunk = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(chunk, dict) and chunk.get("error"):
-                        raise RuntimeError(str(chunk["error"]))
-                    msg = chunk.get("message") or {}
-                    think_delta = msg.get("thinking") or ""
-                    if think_delta:
-                        thinking += think_delta
-                        self.emit("thinking_delta", thinking)
-                    delta = msg.get("content") or ""
-                    if delta:
-                        if not started:
-                            started = True
-                            with self.lock:
-                                if self._active_req == req_id and self.mode == "thinking":
-                                    self.mode = "answering"
-                                    self.emit("mode", "answering")
-                        answer += delta
-                        self.emit("answer_delta", answer)
-                        self.speaker.feed(delta)
-                    if chunk.get("done"):
-                        final = chunk
-                        break
-            finally:
+                web_context, sources = self._web_lookup(web_query, cancel_event)
+            except web_tool.WebSearchCancelled:
+                sources = []
+            except Exception as e:
+                sources = []
+                if not cancel_event.is_set():
+                    self.emit("notice", f"Веб-поиск не сработал: {e}")
+            if cancel_event.is_set():
+                web_context = ""
+            else:
+                with self.lock:
+                    if self._active_req != req_id:
+                        return
+                    self.mode = "thinking"
+                self.emit("mode", "thinking")
+        if not cancel_event.is_set():
+            system = SYSTEM_PROMPT
+            if web_context:
+                system = SYSTEM_PROMPT + "\n\n" + web_context
+            payload = {
+                "model": MODEL,
+                "messages": [{"role": "system", "content": system}] + messages,
+                "stream": True,
+                "think": THINK,
+                "options": {"num_ctx": NUM_CTX},
+            }
+            try:
+                req = urllib.request.Request(
+                    OLLAMA_URL + "/api/chat",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = urllib.request.urlopen(req, timeout=600)
+                with self.lock:
+                    if self._active_req != req_id or cancel_event.is_set():
+                        resp.close()
+                        return
+                    self._resp = resp
                 try:
-                    resp.close()
-                except Exception:
-                    pass
-        except Exception as e:
-            if not cancel_event.is_set():
-                err = self._friendly_ollama_error(e)
+                    for raw in resp:
+                        if cancel_event.is_set():
+                            break
+                        with self.lock:
+                            if self._active_req != req_id:
+                                return
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            chunk = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(chunk, dict) and chunk.get("error"):
+                            raise RuntimeError(str(chunk["error"]))
+                        msg = chunk.get("message") or {}
+                        think_delta = msg.get("thinking") or ""
+                        if think_delta:
+                            thinking += think_delta
+                            self.emit("thinking_delta", thinking)
+                        delta = msg.get("content") or ""
+                        if delta:
+                            if not started:
+                                started = True
+                                with self.lock:
+                                    if self._active_req == req_id and self.mode == "thinking":
+                                        self.mode = "answering"
+                                        self.emit("mode", "answering")
+                            answer += delta
+                            self.emit("answer_delta", answer)
+                            self.speaker.feed(delta)
+                        if chunk.get("done"):
+                            final = chunk
+                            break
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+            except Exception as e:
+                if not cancel_event.is_set():
+                    err = self._friendly_ollama_error(e)
 
         with self.lock:
             if self._active_req != req_id:
                 return  # запрос заменён новым вопросом или сброшен
             self._resp = None
             if answer.strip():
-                self.messages.append({"role": "assistant", "content": answer})
+                assistant_msg = {"role": "assistant", "content": answer}
+                if sources:
+                    assistant_msg["sources"] = copy.deepcopy(sources)
+                self.messages.append(assistant_msg)
             else:
                 if self.messages and self.messages[-1].get("role") == "user":
                     self.messages.pop()
+                sources = []
             if final is not None:
                 pe = int(final.get("prompt_eval_count") or 0)
                 ec = int(final.get("eval_count") or 0)
@@ -1374,6 +1514,7 @@ class VoiceAssistantController:
         self.emit("answer_done", {
             "text": answer,
             "thinking": thinking,
+            "sources": sources,
             "stopped": stopped,
             "context_used": ctx_used,
             "context_max": NUM_CTX,
@@ -1407,6 +1548,7 @@ class _HookHandler(BaseHTTPRequestHandler):
                     "model": MODEL, "wake_word": WAKE_WORD,
                     "context_used": c.context_used, "context_max": NUM_CTX,
                     "tts_enabled": c.tts_enabled, "think": THINK,
+                    "web_enabled": c.web_enabled, "web_available": c.web_available,
                     "chat_id": c.chat_id,
                 }
             state["speaking"] = c.speaker.is_speaking()
@@ -1481,6 +1623,17 @@ class _HookHandler(BaseHTTPRequestHandler):
                 enabled = not c.tts_enabled
             c.set_tts_enabled(enabled)
             self._send(200, {"ok": True, "tts_enabled": c.tts_enabled})
+        elif self.path.startswith("/api/web"):
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                data = {}
+            if "enabled" in data:
+                enabled = bool(data.get("enabled"))
+            else:
+                enabled = not c.web_enabled
+            c.set_web_enabled(enabled)
+            self._send(200, {"ok": True, "web_enabled": c.web_enabled})
         else:
             self._send(404, {"ok": False})
 
