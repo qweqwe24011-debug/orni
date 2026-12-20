@@ -1191,8 +1191,8 @@ class AssistantWindow(Gtk.Window):
         self.web_btn.set_can_focus(False)
         self.web_btn.set_valign(Gtk.Align.CENTER)
         self.web_btn.set_tooltip_text(
-            "Искать в интернете перед каждым ответом (web-search-plus-mcp)\n"
-            "Запрос уходит во внешний поисковый сервис; ответ строится по найденному"
+            "Разрешить модели самой искать в интернете через web-search-plus-mcp\n"
+            "Она вызывает поиск, только когда нужны свежие данные; запрос уходит во внешний сервис"
         )
         self.web_btn.get_style_context().add_class("ghost")
         self.web_btn.connect("clicked", self._on_web_clicked)

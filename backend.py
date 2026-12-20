@@ -45,6 +45,28 @@ WEB_EXTRACT_COUNT = max(0, min(int(os.environ.get("VOICE_ASSISTANT_WEB_EXTRACT",
 WEB_SEARCH_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_WEB_TIMEOUT", "25"))
 WEB_EXTRACT_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_WEB_EXTRACT_TIMEOUT", "30"))
 WEB_CONTEXT_CHARS = max(800, int(os.environ.get("VOICE_ASSISTANT_WEB_CONTEXT_CHARS", "3600")))
+WEB_SEARCH_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Найти актуальную информацию в интернете: новости, свежие события, цены, версии "
+            "продуктов, факты, в которых не уверен. Вызывай сам, когда без интернета ответ "
+            "может быть устаревшим; для общих знаний и вычислений поиск не нужен. Возвращает "
+            "фрагменты найденных страниц. Не перечисляй источники и URL в ответе."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Поисковый запрос (кратко и по существу).",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
 SYSTEM_PROMPT = os.environ.get(
     "VOICE_ASSISTANT_SYSTEM",
     "Ты голосовой ассистент Орнит. Отвечай кратко и по делу на русском языке, если пользователь "
@@ -1558,8 +1580,7 @@ class VoiceAssistantController:
             self._active_req = req_id
             cancel = threading.Event()
             self._cancel_event = cancel
-            web_query = text if self.web_enabled else None
-            self.mode = "searching" if web_query else "thinking"
+            self.mode = "thinking"
             self._persist_active_locked()
             snapshot = [{"role": m["role"], "content": m["content"]} for m in self.messages]
         if old_resp is not None:
@@ -1570,14 +1591,10 @@ class VoiceAssistantController:
         self.emit("rec_source", None)
         self._emit_chats()
         self.emit("user_text", text)
-        if web_query:
-            self.emit("web_query", web_query)
-            self.emit("mode", "searching")
-        else:
-            self.emit("mode", "thinking")
+        self.emit("mode", "thinking")
         self.speaker.begin_answer()
         threading.Thread(
-            target=self._stream_answer, args=(req_id, snapshot, cancel, web_query), daemon=True
+            target=self._stream_answer, args=(req_id, snapshot, cancel), daemon=True
         ).start()
         return True
 
@@ -1619,11 +1636,10 @@ class VoiceAssistantController:
                 pages = []
         now = time.strftime("%d.%m.%Y %H:%M")
         lines = [
-            f"Результаты веб-поиска (уже получены приложением {now}) по запросу: «{query[:300]}».",
-            "Эти данные уже готовы — инструмент веб-поиска не нужен, искать его не надо. Не рассуждай "
-            "о поиске и инструментах: просто используй факты ниже, отвечая на последний вопрос "
-            "пользователя. Не выдумывай факты и ссылки; не пиши URL и списки источников в тексте "
-            "ответа. Если в результатах нет ответа, честно скажи об этом. Будь краток.",
+            f"Результаты веб-поиска ({now}) по запросу: «{query[:300]}».",
+            "Используй эти факты, отвечая на последний вопрос пользователя. Не перечисляй "
+            "источники и не пиши URL в тексте ответа. Не выдумывай факты и ссылки; если в "
+            "результатах нет ответа, честно скажи об этом. Будь краток.",
             "",
         ]
         budget = WEB_CONTEXT_CHARS
@@ -1714,8 +1730,77 @@ class VoiceAssistantController:
             self.emit("mode", prev_mode)
         return decision
 
+    def _execute_web_search(self, req_id, cancel_event, args, started):
+        """Инструмент web_search: модель сама решает, когда и что искать в интернете."""
+        with self.lock:
+            if self._active_req != req_id or cancel_event.is_set():
+                return None, True
+            web_on = self.web_enabled
+            web_available = self.web_available
+            prev_mode = self.mode
+            if prev_mode not in ("thinking", "answering", "searching"):
+                prev_mode = "answering" if started else "thinking"
+        if not web_on:
+            return json.dumps({
+                "ok": False,
+                "error": "Веб-поиск выключен пользователем. Ответь без поиска или предложи включить кнопку «Веб».",
+            }, ensure_ascii=False), False
+        if not web_available:
+            return json.dumps({
+                "ok": False,
+                "error": "Веб-поиск недоступен: web-search-plus-mcp не установлен.",
+            }, ensure_ascii=False), False
+        args = args if isinstance(args, dict) else {}
+        query = " ".join(str(args.get("query") or args.get("q") or "").split())[:400]
+        if not query:
+            return json.dumps({
+                "ok": False,
+                "error": "Пустой поисковый запрос: укажи query.",
+            }, ensure_ascii=False), False
+        with self.lock:
+            if self._active_req != req_id or cancel_event.is_set():
+                return None, True
+            self.mode = "searching"
+        self.emit("web_query", query)
+        self.emit("mode", "searching")
+        try:
+            text = self._web_lookup(query, cancel_event)
+        except web_tool.WebSearchCancelled:
+            return None, True
+        except Exception as e:
+            if cancel_event.is_set():
+                return None, True
+            self.emit("notice", f"Веб-поиск не сработал: {e}")
+            out = json.dumps({
+                "ok": False, "query": query, "error": f"веб-поиск не сработал: {e}",
+            }, ensure_ascii=False)
+        else:
+            if cancel_event.is_set():
+                return None, True
+            if text:
+                out = json.dumps({
+                    "ok": True, "query": query, "content": text,
+                }, ensure_ascii=False)
+            else:
+                out = json.dumps({
+                    "ok": True, "query": query, "results": 0,
+                    "note": "Поиск не дал результатов. Не выдумывай факты — честно скажи, что найти не удалось.",
+                }, ensure_ascii=False)
+        finally:
+            active_ok = False
+            with self.lock:
+                if self._active_req == req_id and not cancel_event.is_set():
+                    active_ok = True
+                    if self.mode == "searching":
+                        self.mode = prev_mode
+            if active_ok:
+                self.emit("mode", prev_mode)
+        return out, False
+
     def _execute_tool(self, req_id, cancel_event, name, args, denied_paths, started):
         """Выполнить инструмент, при необходимости спросив разрешение на внешние пути."""
+        if name == "web_search":
+            return self._execute_web_search(req_id, cancel_event, args, started)
         with self.lock:
             if self._active_req != req_id or cancel_event.is_set():
                 return None, True
@@ -1788,7 +1873,6 @@ class VoiceAssistantController:
         req_id: int,
         messages: list[dict],
         cancel_event: threading.Event,
-        web_query: str | None = None,
     ):
         answer = ""
         thinking = ""
@@ -1796,37 +1880,23 @@ class VoiceAssistantController:
         err = None
         started = False
         denied_paths: set[str] = set()
-        web_context = ""
-        if web_query:
-            try:
-                web_context = self._web_lookup(web_query, cancel_event)
-            except web_tool.WebSearchCancelled:
-                pass
-            except Exception as e:
-                if not cancel_event.is_set():
-                    self.emit("notice", f"Веб-поиск не сработал: {e}")
-            if cancel_event.is_set():
-                web_context = ""
-            else:
-                with self.lock:
-                    if self._active_req != req_id:
-                        return
-                    self.mode = "thinking"
-                self.emit("mode", "thinking")
         if not cancel_event.is_set():
             with self.lock:
                 extra_roots_snapshot = list(self._extra_roots)
+                web_tool_on = bool(self.web_enabled and self.web_available)
             try:
-                local_context = assistant_tools.system_context(extra_roots=extra_roots_snapshot)
+                local_context = assistant_tools.system_context(
+                    extra_roots=extra_roots_snapshot, web_enabled=web_tool_on
+                )
             except Exception as e:
                 local_context = (
                     f"Рабочая папка: {assistant_tools.workspace_dir()}. "
                     f"Сведения о времени/активности недоступны: {e}"
                 )
-            system_parts = [SYSTEM_PROMPT, local_context]
-            if web_context:
-                system_parts.append(web_context)
-            system = "\n\n".join(system_parts)
+            system = "\n\n".join([SYSTEM_PROMPT, local_context])
+            tool_schemas = list(assistant_tools.TOOL_SCHEMAS)
+            if web_tool_on:
+                tool_schemas.append(WEB_SEARCH_SCHEMA)
             working = [{"role": m["role"], "content": m["content"]} for m in messages]
             try:
                 round_idx = 0
@@ -1845,7 +1915,7 @@ class VoiceAssistantController:
                     }
                     allow_tools = round_idx < MAX_TOOL_ROUNDS
                     if allow_tools:
-                        payload["tools"] = assistant_tools.TOOL_SCHEMAS
+                        payload["tools"] = tool_schemas
                     req = urllib.request.Request(
                         OLLAMA_URL + "/api/chat",
                         data=json.dumps(payload).encode("utf-8"),
