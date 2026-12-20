@@ -192,3 +192,21 @@ GigaAM v3 и Piper на CPU. Опционально — **веб-поиск** ч
 | `VOICE_ASSISTANT_TTS_LENGTH_SCALE` | `1.0` | скорость речи (меньше — быстрее) |
 | `VOICE_ASSISTANT_SETTINGS` | `~/.config/voice-assistant/settings.json` | файл настроек (переключатели озвучки и веб-поиска) |
 | `VOICE_ASSISTANT_CHATS` | `~/.config/voice-assistant/chats.json` | файл истории чатов |
+
+### Контекст в RAM, модель целиком в GPU (для небольшой VRAM)
+
+Ollama по умолчанию держит KV-кэш контекста в VRAM и при нехватке памяти часть слоёв модели
+считает на CPU. Чтобы весь контекст (KV-кэш) хранился в оперативной памяти, а модель целиком
+помещалась в GPU, службе `ollama` задаются переменные `LLAMA_ARG_KV_OFFLOAD=0` и
+`LLAMA_ARG_FIT_TARGET=512` (уменьшает резерв VRAM, чтобы все слои влезли):
+
+```bash
+sudo mkdir -p /etc/systemd/system/ollama.service.d
+printf '[Service]\nEnvironment="LLAMA_ARG_KV_OFFLOAD=0"\nEnvironment="LLAMA_ARG_FIT_TARGET=512"\n' \
+  | sudo tee /etc/systemd/system/ollama.service.d/override.conf
+sudo systemctl daemon-reload && sudo systemctl restart ollama
+```
+
+Проверка: `ollama ps` показывает `100% GPU`, а в `journalctl -u ollama` есть
+`llama_kv_cache: CPU KV buffer size`. Временный запас VRAM при этом меньше (~0.5 ГБ), поэтому
+при нехватке памяти Ollama сама оставит часть слоёв на CPU.
