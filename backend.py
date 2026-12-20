@@ -1194,9 +1194,23 @@ class VoiceAssistantController:
             payload = {"active": self.chat_id, "chats": self._summaries_locked()}
         self.emit("chats", payload)
 
+    @staticmethod
+    def _stored_message(m: dict) -> dict:
+        out = {"role": m["role"], "content": m["content"]}
+        st = m.get("stats")
+        if m.get("role") == "assistant" and isinstance(st, dict):
+            clean = {}
+            for key in ("tok_per_s", "elapsed_s", "eval_count"):
+                val = st.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    clean[key] = val
+            if clean:
+                out["stats"] = clean
+        return out
+
     def _persist_active_locked(self):
         """Сохранить текущий диалог в хранилище (вызывать под self.lock)."""
-        msgs = [{"role": m["role"], "content": m["content"]} for m in self.messages]
+        msgs = [self._stored_message(m) for m in self.messages]
         if not msgs:
             self.store.delete(self.chat_id)
             blank = new_blank_chat()
@@ -1874,6 +1888,7 @@ class VoiceAssistantController:
         messages: list[dict],
         cancel_event: threading.Event,
     ):
+        started_at = time.monotonic()
         answer = ""
         thinking = ""
         final = None
@@ -2036,12 +2051,27 @@ class VoiceAssistantController:
                 if not cancel_event.is_set():
                     err = self._friendly_ollama_error(e)
 
+        elapsed_s = max(0.0, time.monotonic() - started_at)
+        stats: dict = {}
+        if final is not None:
+            ec = int(final.get("eval_count") or 0)
+            ed = float(final.get("eval_duration") or 0)
+            if ec > 0:
+                stats["eval_count"] = ec
+            if ec > 0 and ed > 0:
+                stats["tok_per_s"] = round(ec / (ed / 1e9), 1)
+        stats["elapsed_s"] = round(elapsed_s, 2)
+        stopped = bool(cancel_event.is_set()) and final is None
+
         with self.lock:
             if self._active_req != req_id:
                 return  # запрос заменён новым вопросом или сброшен
             self._resp = None
             if answer.strip():
-                self.messages.append({"role": "assistant", "content": answer})
+                msg = {"role": "assistant", "content": answer}
+                if not err and (final is not None or stopped) and stats:
+                    msg["stats"] = dict(stats)
+                self.messages.append(msg)
             else:
                 if self.messages and self.messages[-1].get("role") == "user":
                     self.messages.pop()
@@ -2061,18 +2091,10 @@ class VoiceAssistantController:
             self.emit("context", (ctx_used, NUM_CTX))
             self.emit("mode", "idle")
             return
-        stopped = bool(cancel_event.is_set()) and final is None
         if stopped:
             self.speaker.cancel()
         else:
             self.speaker.finish()
-        stats = {}
-        if final is not None:
-            ec = int(final.get("eval_count") or 0)
-            ed = float(final.get("eval_duration") or 0)
-            stats["eval_count"] = ec
-            if ed > 0:
-                stats["tok_per_s"] = round(ec / (ed / 1e9), 1)
         self.emit("chats", {"active": self.chat_id, "chats": self._summaries_locked()})
         self.emit("answer_done", {
             "text": answer,

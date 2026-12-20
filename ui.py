@@ -570,6 +570,7 @@ class MarkdownRenderer:
         tag("bullet", foreground=ACCENT, weight=Pango.Weight.BOLD)
         tag("gap", size_points=5.0)
         tag("muted", foreground="#74809a", size_points=11.5)
+        tag("meta", foreground="#67728a", size_points=9.4)
         tag("cursor", foreground=ACCENT, weight=Pango.Weight.BOLD, size_points=12.0)
         tag("placeholder_title", foreground="#b4bdd0", weight=Pango.Weight.BOLD, size_points=13.0)
         tag("error_title", foreground="#ff7b72", weight=Pango.Weight.BOLD, size_points=10.0,
@@ -870,7 +871,7 @@ class AnswerView:
     def clear_all(self):
         self.show_placeholder()
 
-    def _insert_turn(self, user: str, assistant: str | None):
+    def _insert_turn(self, user: str, assistant: str | None, stats: dict | None = None):
         md = self.md
         if not self.has_content:
             md.clear()
@@ -882,8 +883,30 @@ class AnswerView:
         md._insert("ОТВЕТ\n", "role")
         if assistant:
             md.render(assistant)
+            self._insert_stats(stats)
         else:
             md._insert("…\n", "muted")
+
+    def _insert_stats(self, stats: dict | None):
+        if not isinstance(stats, dict):
+            return
+        parts = []
+        tok = stats.get("tok_per_s")
+        if isinstance(tok, (int, float)) and not isinstance(tok, bool) and tok > 0:
+            parts.append(f"Скорость: {tok:.1f} ток/с".replace(".", ","))
+        elapsed = stats.get("elapsed_s")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and elapsed >= 0:
+            sec = float(elapsed)
+            if sec >= 60:
+                mins = int(sec // 60)
+                time_str = f"{mins} мин {sec - mins * 60:.1f} с".replace(".", ",")
+            else:
+                time_str = f"{sec:.1f} с".replace(".", ",")
+            parts.append(f"Время на вопрос: {time_str}")
+        if not parts:
+            return
+        self.md._insert("\n", "gap")
+        self.md._insert("  ·  ".join(parts) + "\n", "meta")
 
     def load_chat(self, messages: list[dict]):
         """Показать сохранённый диалог (без потоковой анимации)."""
@@ -905,7 +928,8 @@ class AnswerView:
                     any_turn = True
                 pending_user = content
             elif role == "assistant":
-                self._insert_turn(pending_user or "", content)
+                stats = m.get("stats") if isinstance(m.get("stats"), dict) else None
+                self._insert_turn(pending_user or "", content, stats)
                 pending_user = None
                 any_turn = True
         if pending_user is not None:
@@ -1051,6 +1075,7 @@ class AnswerView:
             self._finish_stream()
             if payload.get("stopped") and not text.strip():
                 self.md._insert("Ответ остановлен.\n", "muted")
+        self._insert_stats(payload.get("stats"))
         self._scroll_to_bottom()
 
     def show_error(self, message: str):

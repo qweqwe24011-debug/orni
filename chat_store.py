@@ -38,7 +38,16 @@ def _clean_chat(raw) -> dict | None:
         role = m.get("role")
         content = m.get("content")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            messages.append({"role": role, "content": content})
+            item = {"role": role, "content": content}
+            if role == "assistant" and isinstance(m.get("stats"), dict):
+                clean = {}
+                for key in ("tok_per_s", "elapsed_s", "eval_count"):
+                    val = m["stats"].get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        clean[key] = val
+                if clean:
+                    item["stats"] = clean
+            messages.append(item)
     try:
         created = float(raw.get("created_at") or time.time())
         updated = float(raw.get("updated_at") or created)
