@@ -120,6 +120,12 @@ label.notice {
     font-family: "Fira Sans", "Noto Sans", sans-serif;
     font-size: 11px;
 }
+label.tool-status {
+    font-family: "Fira Sans", "Noto Sans", sans-serif;
+    font-size: 11px;
+    color: #8cc4ff;
+    margin-bottom: 2px;
+}
 box.sidebar {
     background-color: #0a0c11;
     border-right: 1px solid #1b2231;
@@ -1129,7 +1135,7 @@ class AssistantWindow(Gtk.Window):
         self.web_btn.set_valign(Gtk.Align.CENTER)
         self.web_btn.set_tooltip_text(
             "Искать в интернете перед каждым ответом (web-search-plus-mcp)\n"
-            "Запрос уходит во внешний поисковый сервис; источники показываются под ответом"
+            "Запрос уходит во внешний поисковый сервис; ответ строится по найденному"
         )
         self.web_btn.get_style_context().add_class("ghost")
         self.web_btn.connect("clicked", self._on_web_clicked)
@@ -1167,6 +1173,15 @@ class AssistantWindow(Gtk.Window):
         self.caption.set_margin_top(0)
         self.caption.set_margin_bottom(8)
         center.pack_start(self.caption, False, False, 0)
+        self.tool_status = Gtk.Label()
+        self.tool_status.set_use_markup(True)
+        self.tool_status.set_halign(Gtk.Align.CENTER)
+        self.tool_status.set_line_wrap(True)
+        self.tool_status.set_max_width_chars(70)
+        self.tool_status.set_justify(Gtk.Justification.CENTER)
+        self.tool_status.get_style_context().add_class("tool-status")
+        self.tool_status.set_no_show_all(True)
+        center.pack_start(self.tool_status, False, False, 0)
         self.notice = Gtk.Label()
         self.notice.set_use_markup(True)
         self.notice.set_halign(Gtk.Align.CENTER)
@@ -1322,6 +1337,15 @@ class AssistantWindow(Gtk.Window):
             self.thoughts_btn.set_label("Мысли: выкл")
             ctx.remove_class("thoughts-on")
 
+    def _show_tool(self, message: str | None):
+        if message:
+            self.tool_status.set_markup(
+                f'<span foreground="#8cc4ff">⚙ {GLib.markup_escape_text(message)}</span>'
+            )
+            self.tool_status.show()
+        else:
+            self.tool_status.hide()
+
     def _show_notice(self, message: str | None):
         if message:
             self.notice.set_markup(
@@ -1376,6 +1400,8 @@ class AssistantWindow(Gtk.Window):
             self.circle.set_mode(payload)
             if payload == "thinking":
                 self.thought_panel.start()  # убрать статус веб-поиска перед мыслями
+            if payload == "idle":
+                self._show_tool(None)
             self._update_caption()
         elif event == "rec_source":
             self.rec_source = payload
@@ -1386,24 +1412,31 @@ class AssistantWindow(Gtk.Window):
             self.load_chat(payload)
         elif event == "user_text":
             self._show_notice(None)
+            self._show_tool(None)
             self.thought_panel.start()
             self.answer.on_user_text(payload)
+        elif event == "tool":
+            self._show_tool(str(payload) if payload else None)
         elif event == "web_query":
             self.thought_panel.start()
             self.thought_panel.feed(f"Веб-поиск: {payload}")
         elif event == "thinking_delta":
             self.thought_panel.feed(payload)
         elif event == "answer_delta":
+            self._show_tool(None)
             self.answer.on_answer_delta(payload)
         elif event == "answer_done":
+            self._show_tool(None)
             self.answer.on_answer_done(payload)
         elif event == "error":
+            self._show_tool(None)
             self.answer.show_error(payload)
         elif event == "context":
             used, maximum = payload
             self._set_context(used, maximum)
         elif event == "reset":
             self._show_notice(None)
+            self._show_tool(None)
             self.thought_panel.clear()
             self.answer.clear_all()
             self._set_context(0, self.context_max)

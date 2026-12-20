@@ -20,6 +20,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +29,7 @@ import urllib.request
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import assistant_tools
 import web_tool
 from chat_store import ChatStore, new_chat as new_blank_chat
 
@@ -49,6 +51,8 @@ SYSTEM_PROMPT = os.environ.get(
     "если пользователь не попросит иначе.",
 )
 TRANSCRIPTION_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_TRANSCRIPTION_TIMEOUT", "20"))
+MAX_TOOL_ROUNDS = max(0, min(int(os.environ.get("VOICE_ASSISTANT_MAX_TOOL_ROUNDS", "8")), 20))
+TOOL_DEBUG = os.environ.get("VOICE_ASSISTANT_DEBUG_TOOLS", "0").lower() in ("1", "true", "yes", "on")
 
 HANDY_BIN = shutil.which("handy") or os.path.expanduser("~/.local/bin/handy")
 STT_MODEL = os.environ.get(
@@ -1063,6 +1067,10 @@ class VoiceAssistantController:
         self.tts_enabled = _load_tts_enabled()
         self.web_enabled = _load_web_enabled()
         self.web_available = web_tool.available()
+        try:
+            assistant_tools.ensure_workspace()
+        except Exception:
+            pass
         self.speaker = AnswerSpeaker(self)
         self.listener = AudioListener(self)
         if not (os.path.isfile(HANDY_BIN) and os.access(HANDY_BIN, os.X_OK)):
@@ -1519,6 +1527,21 @@ class VoiceAssistantController:
             budget -= len(content)
         return "\n".join(lines).strip()
 
+    @staticmethod
+    def _parse_tool_args(raw) -> dict:
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
+
     def _stream_answer(
         self,
         req_id: int,
@@ -1549,68 +1572,148 @@ class VoiceAssistantController:
                     self.mode = "thinking"
                 self.emit("mode", "thinking")
         if not cancel_event.is_set():
-            system = SYSTEM_PROMPT
-            if web_context:
-                system = SYSTEM_PROMPT + "\n\n" + web_context
-            payload = {
-                "model": MODEL,
-                "messages": [{"role": "system", "content": system}] + messages,
-                "stream": True,
-                "think": THINK,
-                "options": {"num_ctx": NUM_CTX},
-            }
             try:
-                req = urllib.request.Request(
-                    OLLAMA_URL + "/api/chat",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                local_context = assistant_tools.system_context()
+            except Exception as e:
+                local_context = (
+                    f"Рабочая папка: {assistant_tools.workspace_dir()}. "
+                    f"Сведения о времени/активности недоступны: {e}"
                 )
-                resp = urllib.request.urlopen(req, timeout=600)
-                with self.lock:
-                    if self._active_req != req_id or cancel_event.is_set():
-                        resp.close()
-                        return
-                    self._resp = resp
-                try:
-                    for raw in resp:
-                        if cancel_event.is_set():
+            system_parts = [SYSTEM_PROMPT, local_context]
+            if web_context:
+                system_parts.append(web_context)
+            system = "\n\n".join(system_parts)
+            working = [{"role": m["role"], "content": m["content"]} for m in messages]
+            try:
+                round_idx = 0
+                while True:
+                    if cancel_event.is_set():
+                        break
+                    with self.lock:
+                        if self._active_req != req_id:
+                            return
+                    payload = {
+                        "model": MODEL,
+                        "messages": [{"role": "system", "content": system}] + working,
+                        "stream": True,
+                        "think": THINK,
+                        "options": {"num_ctx": NUM_CTX},
+                    }
+                    allow_tools = round_idx < MAX_TOOL_ROUNDS
+                    if allow_tools:
+                        payload["tools"] = assistant_tools.TOOL_SCHEMAS
+                    req = urllib.request.Request(
+                        OLLAMA_URL + "/api/chat",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = urllib.request.urlopen(req, timeout=600)
+                    with self.lock:
+                        if self._active_req != req_id or cancel_event.is_set():
+                            resp.close()
+                            return
+                        self._resp = resp
+                    round_content = ""
+                    tool_calls: list = []
+                    round_final = None
+                    try:
+                        for raw in resp:
+                            if cancel_event.is_set():
+                                break
+                            with self.lock:
+                                if self._active_req != req_id:
+                                    return
+                            raw = raw.strip()
+                            if not raw:
+                                continue
+                            try:
+                                chunk = json.loads(raw)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(chunk, dict) and chunk.get("error"):
+                                raise RuntimeError(str(chunk["error"]))
+                            msg = chunk.get("message") or {}
+                            think_delta = msg.get("thinking") or ""
+                            if think_delta:
+                                thinking += think_delta
+                                self.emit("thinking_delta", thinking)
+                            delta = msg.get("content") or ""
+                            if delta:
+                                if not started:
+                                    started = True
+                                    with self.lock:
+                                        if self._active_req == req_id and self.mode == "thinking":
+                                            self.mode = "answering"
+                                            self.emit("mode", "answering")
+                                answer += delta
+                                round_content += delta
+                                self.emit("answer_delta", answer)
+                                self.speaker.feed(delta)
+                            tcs = msg.get("tool_calls")
+                            if tcs:
+                                tool_calls.extend(tcs)
+                            if chunk.get("done"):
+                                round_final = chunk
+                                break
+                    finally:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                    with self.lock:
+                        if self._resp is resp:
+                            self._resp = None
+                    if cancel_event.is_set():
+                        break
+                    if tool_calls:
+                        if round_idx >= MAX_TOOL_ROUNDS:
+                            final = round_final
                             break
                         with self.lock:
                             if self._active_req != req_id:
                                 return
-                        raw = raw.strip()
-                        if not raw:
-                            continue
-                        try:
-                            chunk = json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(chunk, dict) and chunk.get("error"):
-                            raise RuntimeError(str(chunk["error"]))
-                        msg = chunk.get("message") or {}
-                        think_delta = msg.get("thinking") or ""
-                        if think_delta:
-                            thinking += think_delta
-                            self.emit("thinking_delta", thinking)
-                        delta = msg.get("content") or ""
-                        if delta:
-                            if not started:
-                                started = True
-                                with self.lock:
-                                    if self._active_req == req_id and self.mode == "thinking":
-                                        self.mode = "answering"
-                                        self.emit("mode", "answering")
-                            answer += delta
+                        if round_content:
+                            # Ответ-преамбула перед вызовом инструмента отделяем от финального ответа.
+                            answer += "\n"
                             self.emit("answer_delta", answer)
-                            self.speaker.feed(delta)
-                        if chunk.get("done"):
-                            final = chunk
+                            self.speaker.feed("\n")
+                        working.append({
+                            "role": "assistant",
+                            "content": round_content,
+                            "tool_calls": tool_calls,
+                        })
+                        for tc in tool_calls:
+                            if cancel_event.is_set():
+                                break
+                            fn = tc.get("function") if isinstance(tc, dict) else None
+                            if not isinstance(fn, dict):
+                                fn = {}
+                            name = str(fn.get("name") or "")
+                            args = self._parse_tool_args(fn.get("arguments"))
+                            self.emit("tool", assistant_tools.action_label(name, args))
+                            result = assistant_tools.execute(name, args)
+                            if TOOL_DEBUG:
+                                print(
+                                    f"[tool] {name} args={json.dumps(args, ensure_ascii=False)} "
+                                    f"-> {result[:500]}",
+                                    file=sys.stderr, flush=True,
+                                )
+                            if cancel_event.is_set():
+                                break
+                            working.append({
+                                "role": "tool",
+                                "tool_name": name,
+                                "content": result,
+                            })
+                        if cancel_event.is_set():
                             break
-                finally:
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
+                        if thinking and not thinking.endswith("\n"):
+                            thinking += "\n"
+                            self.emit("thinking_delta", thinking)
+                        round_idx += 1
+                        continue
+                    final = round_final
+                    break
             except Exception as e:
                 if not cancel_event.is_set():
                     err = self._friendly_ollama_error(e)
@@ -1690,6 +1793,7 @@ class _HookHandler(BaseHTTPRequestHandler):
                     "context_used": c.context_used, "context_max": NUM_CTX,
                     "tts_enabled": c.tts_enabled, "think": THINK,
                     "web_enabled": c.web_enabled, "web_available": c.web_available,
+                    "workspace": assistant_tools.workspace_dir(),
                     "chat_id": c.chat_id,
                 }
             state["speaking"] = c.speaker.is_speaking()

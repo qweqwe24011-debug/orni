@@ -137,7 +137,7 @@ if ! printf "Проверка.\n" | "$HANDY_BIN_DIR/piper" -m "$VOICE_ONNX" -f /
     echo "    ВНИМАНИЕ: проверка синтеза Piper не прошла"
 fi
 
-echo "==> 5/8 Веб-поиск web-search-plus-mcp"
+echo "==> 5/8 Веб-поиск web-search-plus-mcp и помощник активного окна"
 WEB_MCP_BIN="$HANDY_BIN_DIR/web-search-plus-mcp"
 if [ ! -x "$WEB_MCP_BIN" ]; then
     if [ -x "$HOME/.local/bin/uv" ]; then
@@ -155,6 +155,7 @@ if [ -x "$WEB_MCP_BIN" ]; then
 else
     echo "    ВНИМАНИЕ: web-search-plus-mcp не установлен — кнопка «Веб» будет отвечать ошибкой"
 fi
+if python3 -c "import sys; sys.path.insert(0, '$PROJECT_DIR'); import assistant_tools as t; print('    помощник активного окна:', 'готов' if t._compile_helper() else 'недоступен (нужны gcc и libwayland-client)')" 2>/dev/null; then :; fi
 
 echo "==> 6/8 Хук транскрипции"
 cp "$PROJECT_DIR/hooks/transcription" "$APP_DATA/hooks/transcription"
