@@ -202,7 +202,7 @@ GigaAM v3 и Piper на CPU. Опционально — **веб-поиск** ч
 | `VOICE_ASSISTANT_PORT` | `8765` | локальный порт бэкенда/хука |
 | `VOICE_ASSISTANT_WAKE_WORD` | `орнит` | слово-активатор |
 | `VOICE_ASSISTANT_WAKE_TIMEOUT` | `10` | сколько ждать вопрос после слова «Орнит», с |
-| `VOICE_ASSISTANT_VAD_SILENCE` | `0.65` | пауза, завершающая фразу, с |
+| `VOICE_ASSISTANT_VAD_SILENCE` | `2.0` | пауза тишины, завершающая фразу, с (увеличьте, если речь с длинными раздумьями обрывается) |
 | `VOICE_ASSISTANT_TRANSCRIPTION_TIMEOUT` | `20` | таймаут ожидания распознавания, с |
 | `VOICE_ASSISTANT_STT_MODEL` | `handy-computer/gigaam-...Q8_0.gguf` | id модели GigaAM для Handy CLI |
 | `VOICE_ASSISTANT_TTS` | `1` | `0` — озвучка ответов выключена по умолчанию |

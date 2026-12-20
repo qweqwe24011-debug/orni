@@ -144,11 +144,11 @@ def _save_web_enabled(enabled: bool):
 SAMPLE_RATE = 16000
 FRAME_MS = 30
 FRAME_BYTES = SAMPLE_RATE * 2 * FRAME_MS // 1000  # 960 байт = 30 мс s16le моно
-SILENCE_SEC = float(os.environ.get("VOICE_ASSISTANT_VAD_SILENCE", "0.65"))
+SILENCE_SEC = float(os.environ.get("VOICE_ASSISTANT_VAD_SILENCE", "2.0"))
 SILENCE_FRAMES = max(1, int(round(SILENCE_SEC * 1000 / FRAME_MS)))
 WAKE_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_WAKE_TIMEOUT", "10"))
 WAKE_TIMEOUT_FRAMES = max(1, int(round(WAKE_TIMEOUT * 1000 / FRAME_MS)))
-MAX_UTT_BYTES = SAMPLE_RATE * 2 * 20          # максимум 20 с на фразу
+MAX_UTT_BYTES = SAMPLE_RATE * 2 * 60          # максимум 60 с на фразу
 MAX_MANUAL_BYTES = SAMPLE_RATE * 2 * 60       # максимум 60 с ручной записи
 MIN_UTT_BYTES = SAMPLE_RATE * 2 * 25 // 100   # 0.25 с
 CALIBRATION_FRAMES = 24                       # ~0.7 с калибровки шума
@@ -811,6 +811,7 @@ class AudioListener:
         self._init_vals: list[float] = []
         self._noise = 200.0
         self._thr = 600.0
+        self._thr_continue = 360.0
         self._pre: collections.deque[bytes] = collections.deque(maxlen=10)
         self._collecting = False
         self._utt = bytearray()
@@ -919,6 +920,9 @@ class AudioListener:
             except Exception:
                 pass
 
+    def _continue_threshold(self) -> float:
+        return max(self._noise * 1.8, 180.0)
+
     def _reset_vad(self):
         self._pre.clear()
         self._collecting = False
@@ -958,6 +962,7 @@ class AudioListener:
                 median = vals[len(vals) // 2]
                 self._noise = max(30.0, min(2500.0, median))
                 self._thr = max(self._noise * 3.0, 400.0)
+                self._thr_continue = self._continue_threshold()
             return
         thr = self._thr
         if not self._collecting:
@@ -973,6 +978,7 @@ class AudioListener:
                     self._noise = self._noise * 0.97 + rms * 0.03
                 self._noise = max(30.0, min(3000.0, self._noise))
                 self._thr = max(self._noise * 3.0, 400.0)
+                self._thr_continue = self._continue_threshold()
             if self._speech_run >= 2:
                 self._collecting = True
                 self._utt = bytearray()
@@ -983,7 +989,9 @@ class AudioListener:
                 self._silence = 0
             return
         self._utt.extend(frame)
-        if rms > thr:
+        # Продолжение речи считаем по более низкому порогу (гистерезис): тихие
+        # окончания слов и короткие паузы не должны обрывать фразу.
+        if rms > self._thr_continue:
             self._silence = 0
         else:
             self._silence += 1
@@ -1019,7 +1027,9 @@ class AudioListener:
                     self._rec_kind = None
                     self._rec_buf.clear()
             if self._wake_speech and not timed_out:
-                if rms > thr:
+                # После начала речи используем низкий порог продолжения,
+                # чтобы тихие слоги и паузы не обрезали вопрос.
+                if rms > self._thr_continue:
                     self._wake_silence = 0
                 else:
                     self._wake_silence += 1
