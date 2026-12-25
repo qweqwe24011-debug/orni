@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 import assistant_tools
+import organizer as organizer_mod
 import web_tool
 from chat_store import ChatStore, new_chat as new_blank_chat
 
@@ -601,6 +602,84 @@ def _play_chime_async(fn):
         pass
 
 
+# --------------------------------------------------- звуки тревоги и уведомления
+_ALERT_LOCK = threading.Lock()
+_ALERT_PATH = os.path.join(
+    os.path.expanduser("~/.cache/voice-assistant"), "alert-alarm.wav"
+)
+
+
+def _ensure_alert_file(kind: str = "chime") -> str:
+    """Звук для будильника/таймера (несколько громких сигналов) или короткий «дзинь»."""
+    if kind != "alarm":
+        return _ensure_chime_file()
+    with _ALERT_LOCK:
+        if os.path.isfile(_ALERT_PATH) and os.path.getsize(_ALERT_PATH) > 1000:
+            return _ALERT_PATH
+        os.makedirs(os.path.dirname(_ALERT_PATH), exist_ok=True)
+        rate = 44100
+        samples = array.array("h")
+        cycle = ((988.0, 0.16), (0.0, 0.09), (1318.5, 0.16), (0.0, 0.09),
+                 (988.0, 0.16), (0.0, 0.42))
+        for _round in range(4):
+            for freq, dur in cycle:
+                total = int(rate * dur)
+                for i in range(total):
+                    if freq <= 0:
+                        samples.append(0)
+                        continue
+                    t = i / rate
+                    attack = min(1.0, i / (rate * 0.006))
+                    release = min(1.0, (total - i) / (rate * 0.03))
+                    val = math.sin(2.0 * math.pi * freq * t) * 0.34
+                    val += math.sin(2.0 * math.pi * freq * 2.0 * t) * 0.07
+                    samples.append(int(max(-1.0, min(1.0, val * attack * release)) * 32767))
+        tmp = _ALERT_PATH + ".tmp"
+        with wave.open(tmp, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(samples.tobytes())
+        os.replace(tmp, _ALERT_PATH)
+        return _ALERT_PATH
+
+
+def _system_notify(title: str, body: str):
+    """Показать системное уведомление (notify-send или org.freedesktop.Notifications)."""
+    if os.environ.get("VOICE_ASSISTANT_NOTIFY", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    title = str(title or "Уведомление")
+    body = str(body or "")
+
+    def _run():
+        if shutil.which("notify-send"):
+            try:
+                r = subprocess.run(
+                    ["notify-send", "-a", "Орнит", "-t", "8000", title, body],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                )
+                if r.returncode == 0:
+                    return
+            except Exception:
+                pass
+        if shutil.which("gdbus") and (os.environ.get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("XDG_RUNTIME_DIR")):
+            try:
+                subprocess.run(
+                    [
+                        "gdbus", "call", "--session",
+                        "--dest", "org.freedesktop.Notifications",
+                        "--object-path", "/org/freedesktop/Notifications",
+                        "--method", "org.freedesktop.Notifications.Notify",
+                        "Орнит", "0", "", title, body, "[]", "{}", "8000",
+                    ],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                )
+            except Exception:
+                pass
+
+    threading.Thread(target=_run, name="system-notify", daemon=True).start()
+
+
 # ------------------------------------------------------------ аудио/VAD
 # Захват микрофона (parec) идёт в 16 кГц моно s16le, и Handy/GigaAM ждёт
 # WAV именно 16 кГц — менять частоту здесь нельзя без ресемплинга.
@@ -1117,6 +1196,19 @@ class AnswerSpeaker:
             text = clean_for_speech(s)
             if text:
                 self._q.put(("say", gen, text))
+
+    def announce(self, text: str):
+        """Внеочередная озвучка (будильник, таймер, напоминание, встреча)."""
+        cleaned = clean_for_speech(text)
+        if not cleaned or self._closed:
+            return
+        with self.lock:
+            self._gen += 1
+            self._buf = ""
+            self._drain_queue()
+            gen = self._gen
+            self._q.put(("say", gen, cleaned))
+            self._q.put(("end", gen, ""))
 
     def finish(self):
         if not self.controller.tts_enabled:
@@ -1810,6 +1902,11 @@ class VoiceAssistantController:
             pass
         self.speaker = AnswerSpeaker(self)
         self.listener = AudioListener(self)
+        try:
+            self.organizer = organizer_mod.get_organizer(on_notify=self._on_organizer_notify)
+            self.organizer.start()
+        except Exception:
+            self.organizer = None
         if not (os.path.isfile(HANDY_BIN) and os.access(HANDY_BIN, os.X_OK)):
             self.emit("error", "Handy не найден. Запустите install.sh из папки проекта.")
 
@@ -2064,12 +2161,7 @@ class VoiceAssistantController:
         self.emit("audio_devices", result)
         return result
 
-    def play_chime(self):
-        """Короткий звук «дзинь» при распознавании слова активации."""
-        try:
-            wav = _ensure_chime_file()
-        except Exception:
-            return
+    def _play_wav(self, wav: str, timeout: int = 12):
         dev = self.current_output_device()
 
         def _run():
@@ -2084,14 +2176,90 @@ class VoiceAssistantController:
                 try:
                     res = subprocess.run(
                         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=6,
+                        timeout=timeout,
                     )
                     if res.returncode == 0:
                         return
                 except Exception:
                     continue
 
-        threading.Thread(target=_play_chime_async, args=(_run,), name="wake-chime", daemon=True).start()
+        threading.Thread(target=_play_chime_async, args=(_run,), name="alert-sound", daemon=True).start()
+
+    def play_chime(self):
+        """Короткий звук «дзинь» при распознавании слова активации."""
+        try:
+            wav = _ensure_chime_file()
+        except Exception:
+            return
+        self._play_wav(wav, timeout=6)
+
+    def play_alert(self, kind: str = "chime"):
+        """Звук уведомления: короткий «дзинь» или сигнал будильника/таймера."""
+        try:
+            wav = _ensure_alert_file(kind)
+        except Exception:
+            return
+        self._play_wav(wav, timeout=20 if kind == "alarm" else 8)
+
+    def _on_organizer_notify(self, item: dict):
+        """Сработало событие планировщика: уведомление, звук и голос."""
+        if not isinstance(item, dict):
+            return
+        try:
+            self.announce(
+                title=str(item.get("title") or "Уведомление"),
+                text=str(item.get("text") or ""),
+                speak=str(item.get("speak") or ""),
+                kind=str(item.get("kind") or "notification"),
+                sound=bool(item.get("sound", True)),
+                voice=bool(item.get("voice", True)),
+                sound_kind=str(item.get("sound_kind") or "chime"),
+                ref_id=str(item.get("ref_id") or ""),
+            )
+        except Exception:
+            pass
+
+    def announce(
+        self,
+        title: str,
+        text: str,
+        speak: str = "",
+        kind: str = "notification",
+        sound: bool = True,
+        voice: bool = True,
+        sound_kind: str = "chime",
+        ref_id: str = "",
+    ):
+        """Показать уведомление в системе и приложении, проиграть звук и озвучить."""
+        payload = {
+            "kind": kind,
+            "title": title,
+            "text": text,
+            "speak": speak or f"{title}. {text}",
+            "voice": bool(voice),
+            "sound": bool(sound),
+            "sound_kind": sound_kind,
+            "ref_id": ref_id,
+            "created_at": time.time(),
+        }
+        self.emit("notification", payload)
+        _system_notify(title, text)
+        if sound:
+            self.play_alert(sound_kind)
+        if voice:
+            phrase = str(speak or "").strip() or (f"{title}. {text}" if text else title)
+
+            def _say():
+                if sound:
+                    time.sleep(0.65)
+                if self._closing:
+                    return
+                try:
+                    self.speaker.announce(phrase)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_say, name="announce-tts", daemon=True).start()
 
     # -------------------------------------------------------------- модель
     @staticmethod
@@ -3155,6 +3323,11 @@ class VoiceAssistantController:
 
     def shutdown(self):
         self._closing = True
+        try:
+            if getattr(self, "organizer", None) is not None:
+                self.organizer.stop()
+        except Exception:
+            pass
         self.listener.stop()
         self.speaker.shutdown()
         with self.lock:
@@ -4737,6 +4910,30 @@ class _HookHandler(BaseHTTPRequestHandler):
             self._send(200, {
                 "ok": True, "current": c.model, "models": c.list_models(),
             })
+        elif self.path.startswith("/api/organizer") and c is not None:
+            try:
+                org = getattr(c, "organizer", None)
+                if org is None:
+                    self._send(503, {"ok": False, "error": "планировщик не запущен"})
+                else:
+                    self._send(200, org.snapshot())
+            except Exception as e:
+                self._send(500, {"ok": False, "error": str(e)})
+        elif self.path.startswith("/api/notifications") and c is not None:
+            try:
+                org = getattr(c, "organizer", None)
+                if org is None:
+                    self._send(503, {"ok": False, "error": "планировщик не запущен"})
+                else:
+                    query = parse_qs(urlsplit(self.path).query)
+                    limit = 50
+                    try:
+                        limit = max(1, min(200, int((query.get("limit") or ["50"])[0])))
+                    except Exception:
+                        pass
+                    self._send(200, {"ok": True, "notifications": org.recent_notifications(limit)})
+            except Exception as e:
+                self._send(500, {"ok": False, "error": str(e)})
         elif self.path == "/api/provider" and c is not None:
             self._send(200, c.api_status())
         elif self.path == "/api/audio/devices" and c is not None:

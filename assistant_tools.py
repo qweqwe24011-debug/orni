@@ -34,6 +34,8 @@ import time
 import zipfile
 import xml.etree.ElementTree as ET
 
+import organizer as _organizer
+
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 HELPERS_DIR = os.path.join(PROJECT_DIR, "helpers")
 CACHE_DIR = os.path.expanduser("~/.cache/voice-assistant")
@@ -428,7 +430,9 @@ def system_context(extra_roots=None, web_enabled: bool = False) -> str:
     tools_line = (
         "get_time, get_user_activity, list_files, read_file, write_file, "
         "make_dir, move_path, delete_path, run_python, run_command, "
-        "read_image, ocr_image, take_screenshot, document, archive, clipboard"
+        "read_image, ocr_image, take_screenshot, document, archive, clipboard, "
+        "alarm, timer, stopwatch, reminder, calendar, todo, notes, shopping, "
+        "habits, goals"
     )
     if web_enabled:
         tools_line += ", web_search, web_fetch"
@@ -501,7 +505,21 @@ def system_context(extra_roots=None, web_enabled: bool = False) -> str:
         "страницу в PNG и используй ocr_image.\n"
         "7. Никогда не утверждай, что действие выполнено, пока инструмент не вернул \"ok\": true; "
         "при ошибке инструмента честно сообщи её. Не выдумывай содержимое файлов и "
-        "результаты команд."
+        "результаты команд.\n"
+        "8. Планировщик и личные дела: alarm (будильники разовые и по дням недели), timer "
+        "(таймер обратного отсчёта и Помодоро: kind=pomodoro), stopwatch (секундомер с кругами), "
+        "reminder (напоминания на время, через N минут и повторяющиеся), calendar (локальный "
+        "календарь и подключённые CalDAV/Google/ICS: список на день/неделю, создание, перенос, "
+        "удаление встреч, поиск свободного слота, экспорт/импорт ICS), todo (задачи с "
+        "приоритетами, дедлайнами, проектами и повторами), notes (заметки), shopping (список "
+        "покупок), habits (трекер привычек) и goals (цели). Для любых просьб поставить будильник, "
+        "таймер, напоминание, встречу, задачу, заметку, покупку, привычку или цель сразу вызывай "
+        "соответствующий инструмент, не переспрашивай подтверждение. Текущие дата и время "
+        "компьютера указаны выше — используй их; передавай даты YYYY-MM-DD и время ЧЧ:ММ, для "
+        "относительных сроков удобно in_minutes. Повторения: repeat=daily/weekly/monthly/yearly/"
+        "weekdays или interval_minutes; дни недели 0=пн…6=вс. Системные уведомления, звук и "
+        "озвучку при срабатывании ассистент выполняет сам; тебе достаточно создать запись и "
+        "кратко подтвердить пользователю."
     )
 
 
@@ -2994,6 +3012,11 @@ _EXECUTORS = {
     "archive": _tool_archive,
 }
 
+for _org_tool_name in _organizer.ORGANIZER_TOOLS:
+    _EXECUTORS[_org_tool_name] = (
+        lambda args, _ctx=None, _name=_org_tool_name: _organizer.execute_tool(_name, args)
+    )
+
 
 def action_label(name: str, args: dict) -> str:
     """Короткое описание действия для строки статуса в интерфейсе."""
@@ -3080,6 +3103,115 @@ def action_label(name: str, args: dict) -> str:
         if act in ("clear", "clear_history", "reset"):
             return "очищаю историю буфера обмена"
         return "читаю буфер обмена"
+    if name == "alarm":
+        act = str(args.get("action") or "list").strip().lower()
+        if act in ("create", "add", "set", "new"):
+            return f"ставлю будильник на {args.get('time') or '?'}"
+        if act in ("delete", "remove", "del", "clear"):
+            return "убираю будильник"
+        if act in ("snooze", "snooze_alarm"):
+            return "откладываю будильник"
+        if act in ("toggle", "enable", "disable", "dismiss", "stop"):
+            return "меняю будильник"
+        return "смотрю будильники"
+    if name == "timer":
+        act = str(args.get("action") or "list").strip().lower()
+        kind = str(args.get("kind") or "").strip().lower()
+        if act in ("start", "create", "add", "set"):
+            return "запускаю Помодоро" if kind in ("pomodoro", "помодоро", "pomo") else "запускаю таймер"
+        if act in ("cancel", "delete", "remove", "stop"):
+            return "отменяю таймер"
+        if act in ("pause", "resume", "add"):
+            return "меняю таймер"
+        return "смотрю таймеры"
+    if name == "stopwatch":
+        act = str(args.get("action") or "status").strip().lower()
+        if act in ("start", "new", "reset_start"):
+            return "запускаю секундомер"
+        if act in ("stop", "pause"):
+            return "останавливаю секундомер"
+        if act == "lap":
+            return "отмечаю круг секундомера"
+        if act == "reset":
+            return "сбрасываю секундомер"
+        return "смотрю секундомер"
+    if name == "reminder":
+        act = str(args.get("action") or "list").strip().lower()
+        if act in ("create", "add", "set", "new"):
+            return "ставлю напоминание"
+        if act in ("delete", "remove", "del", "clear"):
+            return "убираю напоминание"
+        if act in ("snooze", "postpone"):
+            return "откладываю напоминание"
+        if act in ("dismiss", "done", "stop", "update", "edit"):
+            return "меняю напоминание"
+        return "смотрю напоминания"
+    if name == "calendar":
+        act = str(args.get("action") or "list").strip().lower()
+        if act in ("create", "add", "new"):
+            return f"создаю встречу «{args.get('title') or '?'}»"
+        if act in ("update", "edit", "change", "move", "reschedule"):
+            return "меняю встречу"
+        if act in ("delete", "remove", "del"):
+            return "удаляю встречу"
+        if act in ("free_slots", "free", "find_slot", "find_slots"):
+            return "ищу свободное время"
+        if act in ("day", "week", "list", "show", "upcoming"):
+            return "смотрю календарь"
+        if act in ("calendars_add", "add_calendar", "add_source", "connect"):
+            return "подключаю календарь"
+        if act in ("sync", "refresh", "sync_calendars"):
+            return "синхронизирую календарь"
+        if act in ("import_ics", "export_ics", "import", "export"):
+            return "работаю с ICS-календарём"
+        return "смотрю календарь"
+    if name == "todo":
+        act = str(args.get("action") or "list").strip().lower()
+        if act in ("add", "create", "new", "set"):
+            return f"добавляю задачу «{args.get('title') or '?'}»"
+        if act in ("done", "complete", "check", "finish"):
+            return "отмечаю задачу выполненной"
+        if act in ("delete", "remove", "del", "clear", "clear_done", "clear_completed"):
+            return "убираю задачу"
+        if act in ("update", "edit", "change", "snooze", "postpone", "undone", "reopen"):
+            return "меняю задачу"
+        return "смотрю задачи"
+    if name == "notes":
+        act = str(args.get("action") or "list").strip().lower()
+        if act in ("add", "create", "new", "set"):
+            return "сохраняю заметку"
+        if act in ("delete", "remove", "del", "clear"):
+            return "удаляю заметку"
+        if act in ("update", "edit", "change", "append"):
+            return "меняю заметку"
+        return "смотрю заметки"
+    if name == "shopping":
+        act = str(args.get("action") or "list").strip().lower()
+        if act in ("add", "create", "new", "put"):
+            return "добавляю в список покупок"
+        if act in ("remove", "delete", "del", "clear", "clear_bought", "clear_done"):
+            return "убираю из списка покупок"
+        return "смотрю список покупок"
+    if name == "habits":
+        act = str(args.get("action") or "list").strip().lower()
+        if act in ("add", "create", "new", "set"):
+            return f"добавляю привычку «{args.get('name') or '?'}»"
+        if act in ("check", "done", "mark", "complete"):
+            return "отмечаю привычку"
+        if act in ("delete", "remove", "del"):
+            return "удаляю привычку"
+        return "смотрю привычки"
+    if name == "goals":
+        act = str(args.get("action") or "list").strip().lower()
+        if act in ("add", "create", "new", "set"):
+            return f"добавляю цель «{args.get('title') or '?'}»"
+        if act in ("complete", "done", "finish"):
+            return "отмечаю цель достигнутой"
+        if act in ("delete", "remove", "del"):
+            return "удаляю цель"
+        if act in ("update", "edit", "change", "progress", "set_progress"):
+            return "обновляю прогресс цели"
+        return "смотрю цели"
     return f"инструмент {name}"
 
 
@@ -3409,6 +3541,214 @@ def _schemas() -> list[dict]:
                 "text": {"type": "string", "description": "Текст для записи в буфер (action=set)."},
                 "max_chars": {"type": "integer", "description": "Максимум символов для get (по умолчанию 12000)"},
                 "limit": {"type": "integer", "description": "Сколько записей истории показать (по умолчанию 20)"},
+            },
+            ["action"],
+        ),
+        f(
+            "alarm",
+            "Будильник разовый или повторяющийся по дням недели, со звуком и голосом. "
+            "action=create/list/update/snooze/dismiss/toggle/delete/clear. Время time='07:30'; "
+            "для разового на конкретную дату — date='YYYY-MM-DD'; для повторяющегося — "
+            "repeat_days (0=пн,1=вт,…,6=вс) или repeat='daily'/'weekdays'/'weekends'/'weekly'. "
+            "snooze откладывает на minutes минут.",
+            {
+                "action": {"type": "string", "enum": ["create", "list", "update", "snooze", "dismiss", "toggle", "delete", "clear"]},
+                "id": {"type": "string", "description": "id будильника для update/snooze/dismiss/toggle/delete"},
+                "time": {"type": "string", "description": "Время ЧЧ:ММ (можно полную дату-время)"},
+                "date": {"type": "string", "description": "Дата разового будильника YYYY-MM-DD"},
+                "label": {"type": "string", "description": "Подпись, например «Подъём»"},
+                "repeat_days": {"type": "array", "items": {"type": "string"}, "description": "Дни недели: 0=пн…6=вс или строки пн,вт,…"},
+                "repeat": {"type": "string", "description": "daily / weekdays / weekends / weekly / none"},
+                "minutes": {"type": "integer", "description": "На сколько минут отложить (snooze, по умолчанию 9)"},
+                "sound": {"type": "boolean", "description": "Сигнал со звуком (по умолчанию true)"},
+                "voice": {"type": "boolean", "description": "Голосовая озвучка (по умолчанию true)"},
+                "enabled": {"type": "boolean", "description": "Вкл/выкл при update"},
+            },
+            ["action"],
+        ),
+        f(
+            "timer",
+            "Таймер обратного отсчёта и Помодоро. action=start/list/pause/resume/add/cancel. "
+            "Для обычного таймера: minutes (минуты) или duration ('5m', '1ч 30м') или seconds. "
+            "Для Помодоро: kind='pomodoro', work_minutes (25), break_minutes (5), "
+            "long_break_minutes (15), rounds (4). По завершении звучит сигнал и голосовое "
+            "уведомление; Помодоро сам переключает работу и перерыв. pause/resume/add — по id.",
+            {
+                "action": {"type": "string", "enum": ["start", "list", "pause", "resume", "add", "cancel"]},
+                "kind": {"type": "string", "enum": ["timer", "pomodoro"], "description": "timer (по умолчанию) или pomodoro"},
+                "label": {"type": "string", "description": "Название таймера"},
+                "minutes": {"type": "number", "description": "Длительность в минутах (или сколько добавить)"},
+                "seconds": {"type": "integer", "description": "Длительность в секундах"},
+                "duration": {"type": "string", "description": "Длительность строкой: '5m', '1ч 30м', '00:05:00'"},
+                "work_minutes": {"type": "integer", "description": "Помодоро: минут работы (25)"},
+                "break_minutes": {"type": "integer", "description": "Помодоро: короткий перерыв (5)"},
+                "long_break_minutes": {"type": "integer", "description": "Помодоро: длинный перерыв (15)"},
+                "rounds": {"type": "integer", "description": "Помодоро: раундов до длинного перерыва (4)"},
+                "id": {"type": "string", "description": "id таймера для pause/resume/add/cancel"},
+                "sound": {"type": "boolean"}, "voice": {"type": "boolean"},
+            },
+            ["action"],
+        ),
+        f(
+            "stopwatch",
+            "Секундомер: action=start/pause/resume/stop/lap/reset/status/delete. "
+            "Показывает прошедшее время и круги.",
+            {
+                "action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "lap", "reset", "status", "delete"]},
+                "id": {"type": "string", "description": "id секундомера"},
+                "label": {"type": "string", "description": "Название секундомера"},
+            },
+            ["action"],
+        ),
+        f(
+            "reminder",
+            "Напоминания: на время, через N минут, повторяющиеся (daily/weekly/monthly/yearly/"
+            "weekdays/каждые N минут). action=create/list/update/snooze/dismiss/delete/clear. "
+            "Время: at='2026-12-27 18:00' или time='18:00', либо in_minutes=10. При срабатывании — "
+            "системное уведомление, звук и голосовая озвучка.",
+            {
+                "action": {"type": "string", "enum": ["create", "list", "update", "snooze", "dismiss", "delete", "clear"]},
+                "id": {"type": "string", "description": "id напоминания"},
+                "text": {"type": "string", "description": "Текст напоминания"},
+                "at": {"type": "string", "description": "Когда напомнить: ISO/дата-время/ЧЧ:ММ/'через 10 минут'"},
+                "in_minutes": {"type": "number", "description": "Через сколько минут напомнить"},
+                "repeat": {"type": "string", "description": "none/daily/weekly/monthly/yearly/weekdays/every 30m/интервал"},
+                "interval_minutes": {"type": "number", "description": "Повтор каждые N минут"},
+                "weekdays": {"type": "array", "items": {"type": "string"}, "description": "Дни недели 0=пн…6=вс"},
+                "repeat_until": {"type": "string", "description": "Дата окончания повторов"},
+                "minutes": {"type": "integer", "description": "На сколько отложить (snooze, по умолчанию 10)"},
+                "enabled": {"type": "boolean"}, "sound": {"type": "boolean"}, "voice": {"type": "boolean"},
+            },
+            ["action"],
+        ),
+        f(
+            "calendar",
+            "Календарь и встречи: action=list/day/week/create/update/move/delete/free_slots/"
+            "calendars/calendars_add/calendars_remove/sync/import_ics/export_ics. Локальные встречи "
+            "можно создавать, переносить (move/update с новым start), удалять; day/week показывают "
+            "день/неделю с учётом подключённых календарей. free_slots ищет свободные окна "
+            "(duration_minutes, work_start/work_end, days, skip_weekends). calendars_add подключает "
+            "Google Calendar (секретная ссылка .ics), CalDAV (url, username, password) или ICS-ссылку. "
+            "Напоминания о встречах приходят заранее (reminder_minutes, по умолчанию [10]).",
+            {
+                "action": {"type": "string", "enum": ["list", "day", "week", "create", "update", "move", "delete", "free_slots", "calendars", "calendars_add", "calendars_remove", "sync", "import_ics", "export_ics"]},
+                "id": {"type": "string", "description": "id события или источника календаря"},
+                "title": {"type": "string", "description": "Название встречи"},
+                "start": {"type": "string", "description": "Начало: '2026-12-27 15:00', ISO или 'завтра 15:00'"},
+                "end": {"type": "string", "description": "Окончание (по умолчанию +1 час или duration_minutes)"},
+                "date": {"type": "string", "description": "Дата YYYY-MM-DD / 'сегодня' / 'завтра'"},
+                "time": {"type": "string", "description": "Время ЧЧ:ММ (вместе с date/start)"},
+                "all_day": {"type": "boolean", "description": "Событие на весь день"},
+                "duration_minutes": {"type": "integer", "description": "Длительность встречи/слота в минутах"},
+                "location": {"type": "string", "description": "Место встречи"},
+                "description": {"type": "string", "description": "Описание/заметки"},
+                "reminder_minutes": {"type": "array", "items": {"type": "integer"}, "description": "За сколько минут напомнить (0=в начале), например [15, 5]"},
+                "days": {"type": "integer", "description": "Сколько дней показать/искать (week: 7)"},
+                "work_start": {"type": "string", "description": "Начало рабочего дня для free_slots (09:00)"},
+                "work_end": {"type": "string", "description": "Конец рабочего дня (18:00)"},
+                "skip_weekends": {"type": "boolean", "description": "Пропускать выходные при поиске слота (по умолчанию true)"},
+                "limit": {"type": "integer", "description": "Сколько свободных слотов вернуть (по умолчанию 5)"},
+                "url": {"type": "string", "description": "Ссылка календаря (.ics Google/ICS или CalDAV)"},
+                "name": {"type": "string", "description": "Название календаря"},
+                "kind": {"type": "string", "enum": ["google", "caldav", "ics"], "description": "Тип внешнего календаря"},
+                "username": {"type": "string", "description": "Логин CalDAV (если нужен)"},
+                "password": {"type": "string", "description": "Пароль CalDAV (если нужен)"},
+                "path": {"type": "string", "description": "Путь файла для import_ics/export_ics"},
+            },
+            ["action"],
+        ),
+        f(
+            "todo",
+            "Список дел: action=add/list/update/done/undone/snooze/delete/clear_done/clear. "
+            "Задачи с приоритетом (high/medium/normal/low), дедлайном (due), проектом (project), "
+            "заметками и повторами (repeat: daily/weekly/monthly/weekdays или interval_minutes). "
+            "При выполнении повторяющейся задачи создаётся следующая. В list можно фильтровать "
+            "project, priority, period='today'/'week'/'overdue', include_done.",
+            {
+                "action": {"type": "string", "enum": ["add", "list", "update", "done", "undone", "snooze", "delete", "clear_done", "clear"]},
+                "id": {"type": "string", "description": "id задачи"},
+                "title": {"type": "string", "description": "Текст задачи"},
+                "notes": {"type": "string", "description": "Заметки к задаче"},
+                "priority": {"type": "string", "description": "high/medium/normal/low или высокий/средний/обычный/низкий"},
+                "due": {"type": "string", "description": "Дедлайн: '2026-12-27 18:00', дата, 'завтра 10:00'"},
+                "in_minutes": {"type": "number", "description": "Срок через N минут"},
+                "project": {"type": "string", "description": "Проект/список"},
+                "repeat": {"type": "string", "description": "Повтор: none/daily/weekly/monthly/yearly/weekdays/interval"},
+                "interval_minutes": {"type": "number", "description": "Повтор каждые N минут"},
+                "weekdays": {"type": "array", "items": {"type": "string"}, "description": "Дни недели для повтора"},
+                "period": {"type": "string", "description": "Фильтр list: today/week/overdue"},
+                "include_done": {"type": "boolean", "description": "Показать выполненные"},
+                "minutes": {"type": "integer", "description": "На сколько отложить (snooze, по умолчанию 60)"},
+            },
+            ["action"],
+        ),
+        f(
+            "notes",
+            "Заметки: action=add/list/get/update/append/delete/clear. Умеет искать (list с query), "
+            "показывать полный текст (get по id), дописывать (append) и удалять. Верни текст заметки "
+            "пользователю и озвучь, если он просит прочитать/озвучить.",
+            {
+                "action": {"type": "string", "enum": ["add", "list", "get", "update", "append", "delete", "clear"]},
+                "id": {"type": "string", "description": "id заметки"},
+                "title": {"type": "string", "description": "Заголовок заметки"},
+                "text": {"type": "string", "description": "Текст заметки"},
+                "tags": {"type": "string", "description": "Теги через запятую"},
+                "query": {"type": "string", "description": "Поисковый запрос для list"},
+                "append": {"type": "string", "description": "Текст, который дописать в конец заметки"},
+            },
+            ["action"],
+        ),
+        f(
+            "shopping",
+            "Список покупок: action=add/list/remove/done/undone/update/clear_bought/clear. "
+            "Можно добавить одну позицию (name/item) или несколько (items — список строк). "
+            "remove/done/undone принимают id или название. list показывает, что купить и что куплено.",
+            {
+                "action": {"type": "string", "enum": ["add", "list", "remove", "done", "undone", "update", "clear_bought", "clear"]},
+                "id": {"type": "string", "description": "id позиции"},
+                "name": {"type": "string", "description": "Название позиции (или позиции через запятую)"},
+                "item": {"type": "string", "description": "То же, что name"},
+                "items": {"type": "array", "items": {"type": "string"}, "description": "Несколько позиций сразу"},
+                "qty": {"type": "string", "description": "Количество/комментарий, например '2 кг'"},
+                "only_open": {"type": "boolean", "description": "Показать только то, что ещё нужно купить"},
+            },
+            ["action"],
+        ),
+        f(
+            "habits",
+            "Трекер привычек: action=add/list/check/uncheck/history/update/delete. Привычка с целью "
+            "target_per_week (раз в неделю), заметками и необязательным ежедневным напоминанием "
+            "remind_time='20:00'. check отмечает выполнение на сегодня (или date), считает серию "
+            "и выполнение за неделю.",
+            {
+                "action": {"type": "string", "enum": ["add", "list", "check", "uncheck", "history", "update", "delete"]},
+                "id": {"type": "string", "description": "id привычки"},
+                "name": {"type": "string", "description": "Название привычки"},
+                "target_per_week": {"type": "integer", "description": "Сколько раз в неделю (по умолчанию 7)"},
+                "unit": {"type": "string", "description": "Единица измерения"},
+                "notes": {"type": "string"},
+                "remind_time": {"type": "string", "description": "Время ежедневного напоминания ЧЧ:ММ"},
+                "date": {"type": "string", "description": "Дата отметки (по умолчанию сегодня)"},
+                "count": {"type": "integer", "description": "Количество за день (по умолчанию 1)"},
+                "days": {"type": "integer", "description": "Период истории в днях"},
+            },
+            ["action"],
+        ),
+        f(
+            "goals",
+            "Трекер целей: action=add/list/update/progress/complete/reopen/delete. Цель с прогрессом "
+            "0–100% или счётчиком target_value/current_value (unit), дедлайном deadline.",
+            {
+                "action": {"type": "string", "enum": ["add", "list", "update", "progress", "complete", "reopen", "delete"]},
+                "id": {"type": "string", "description": "id цели"},
+                "title": {"type": "string", "description": "Название цели"},
+                "description": {"type": "string", "description": "Описание/заметки"},
+                "progress": {"type": "number", "description": "Прогресс 0–100"},
+                "target_value": {"type": "number", "description": "Целевое числовое значение"},
+                "current_value": {"type": "number", "description": "Текущее числовое значение"},
+                "unit": {"type": "string", "description": "Единица: книги, км, часы и т.п."},
+                "deadline": {"type": "string", "description": "Срок: дата или дата-время"},
+                "include_done": {"type": "boolean", "description": "Показать завершённые цели"},
             },
             ["action"],
         ),

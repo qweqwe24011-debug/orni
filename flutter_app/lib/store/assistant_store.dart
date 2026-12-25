@@ -416,6 +416,18 @@ class AssistantStore extends ChangeNotifier {
         notice = p?.toString();
         noticeSeq++;
         break;
+      case 'notification':
+        if (p is Map) {
+          final m = Map<String, dynamic>.from(p);
+          final title = (m['title'] ?? 'Уведомление').toString().trim();
+          final text = (m['text'] ?? '').toString().trim();
+          notice = text.isEmpty ? title : '$title: $text';
+          noticeSeq++;
+        } else if (p != null) {
+          notice = p.toString();
+          noticeSeq++;
+        }
+        break;
       case 'audio_devices':
         if (p is Map) {
           final devs = AudioDevices.fromJson(Map<String, dynamic>.from(p));

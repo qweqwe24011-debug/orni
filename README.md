@@ -171,6 +171,45 @@ flutter build linux --release
     X11 есть запасной путь через `xclip`/`xsel`/Tk.
   - **Время**: `get_time` — дата, время, день недели и часовой пояс с этого компьютера; текущее время
     также подставляется в системный промпт каждого запроса.
+  - **Планировщик и личные дела** — данные хранятся локально в
+    `~/.config/voice-assistant/organizer.json` (права 600; путь меняется через
+    `VOICE_ASSISTANT_ORGANIZER`), фоновый поток проверяет сроки каждые 0.3 с. При срабатывании
+    показывается системное уведомление (`notify-send`, запасной путь — `gdbus` +
+    `org.freedesktop.Notifications`), проигрывается звук (короткий «дзинь» или сигнал тревоги) и
+    выполняется голосовая озвучка через Piper (даже если озвучка ответов выключена); в
+    Flutter-интерфейсе уведомление показывается баннером, а по SSE приходит событие `notification`.
+    Внешние уведомления можно отключить переменной `VOICE_ASSISTANT_NOTIFY=0`. Инструменты:
+    - `alarm` — будильники: разовые на дату/время и повторяющиеся по дням недели
+      (`repeat_days` 0=пн…6=вс, `repeat=daily/weekdays/weekends/weekly`), подпись, звук и голос;
+      действия `create/list/update/snooze/dismiss/toggle/delete/clear`.
+    - `timer` — таймер обратного отсчёта (`minutes`/`seconds`/`duration`) и Помодоро
+      (`kind=pomodoro`, `work_minutes`, `break_minutes`, `long_break_minutes`, `rounds`):
+      `start/list/pause/resume/add/cancel`; Помодоро сам переключает работу, короткий и длинный
+      перерывы.
+    - `stopwatch` — секундомер с кругами: `start/pause/resume/stop/lap/reset/status/delete`.
+    - `reminder` — напоминания на время (`at`) или через N минут (`in_minutes`), повторяющиеся
+      (`repeat=daily/weekly/monthly/yearly/weekdays`, `interval_minutes` или `repeat="every 30m"`),
+      отложить (`snooze`) и выполнить (`dismiss`); `create/list/update/snooze/dismiss/delete/clear`.
+    - `calendar` — локальный календарь и встречи: `create/update/move/delete`, просмотр
+      `day`/`week`/`list`, напоминания о встречах заранее (`reminder_minutes`, по умолчанию за
+      10 минут), поиск свободного окна `free_slots` (`duration_minutes`, `work_start`/`work_end`,
+      `days`, `skip_weekends`), экспорт/импорт ICS (`export_ics`/`import_ics`). Внешние календари:
+      Google Calendar (секретная `.ics`-ссылка), CalDAV (`url`, `username`, `password`) и любые
+      ICS-ссылки — `calendars_add`, `calendars`, `calendars_remove`, `sync`; внешние события
+      доступны только для чтения, кэшируются (TTL 5 минут) и раскрывают повторы RRULE (FREQ,
+      INTERVAL, COUNT, UNTIL, BYDAY).
+    - `todo` — список дел: задачи с приоритетом (`high/medium/normal/low`), дедлайном, проектом,
+      заметками и повторами; `add/list/update/done/undone/snooze/delete/clear_done/clear`. При
+      выполнении повторяющейся задачи создаётся следующая; список фильтруется по проекту,
+      приоритету, `period=today/week/overdue`; о наступившем дедлайне приходит уведомление.
+    - `notes` — заметки: `add/list/get/update/append/delete/clear`, поиск по тексту, заголовку и
+      тегам (`query`); содержимое можно озвучить.
+    - `shopping` — список покупок: `add` (одна или несколько позиций, количество), `list`
+      (купить/куплено), `done/undone/remove/update/clear_bought/clear`.
+    - `habits` — трекер привычек: `add/list/check/uncheck/history/update/delete`, цель раз в неделю,
+      серия, выполнение за неделю и ежедневное напоминание (`remind_time`).
+    - `goals` — трекер целей: `add/list/update/progress/complete/reopen/delete`, прогресс 0–100% или
+      счётчик `target_value`/`current_value` с единицей измерения и дедлайном.
   - **Чем занят пользователь**: `get_user_activity` — активное приложение и заголовок окна, плюс
     список открытых окон. На COSMIC (Wayland) используется протокол `zcosmic_toplevel_info_v1`
     через маленький помощник `helpers/active_window.c`, который собирается автоматически при первом
@@ -274,6 +313,11 @@ flutter build linux --release
   poppler-utils), архивы (zip/tar/7z), буфер обмена (wl-clipboard и история копирований).
   Картинки и OCR (`read_image`, `ocr_image`, анализ скриншотов) выполняются в `backend.py` через
   зрячую модель Ollama.
+- `organizer/` — планировщик и личное хранилище: `core.py` (JSON-хранилище, фоновый поток, `tick()`),
+  `tools_schedule.py` (будильники, таймеры, Помодоро, секундомер, напоминания), `tools_calendar.py`
+  (события, свободные слоты, напоминания о встречах, внешние календари), `tools_personal.py`
+  (задачи, заметки, покупки, привычки, цели), `ics.py` (разбор/экспорт ICS, RRULE, CalDAV REPORT,
+  Google/ICS-ссылки), `util.py` (даты, время, длительности, повторы).
 - `helpers/` — исходники и протокол Wayland-помощника `active_window` для COSMIC.
 - `rctrl-toggle.sh` — команда для глобального ярлыка правого Ctrl в COSMIC.
 - `hooks/transcription` — хук Handy.
@@ -296,7 +340,9 @@ flutter build linux --release
 
 ### API бэкенда (localhost)
 
-- `GET /api/events` — SSE-поток событий движка для Flutter-клиента (`answer_delta`, `answer_done`, `thinking_delta`, `tool`, `web_query`, `mode`, `rec_source`, `context`, `error`, `notice`, `speaking`, `chats`, `chat_loaded`, `model`, `models_changed`, `api_config`, `model_pull`, `audio_devices`, `reset`).
+- `GET /api/events` — SSE-поток событий движка для Flutter-клиента (`answer_delta`, `answer_done`, `thinking_delta`, `tool`, `web_query`, `mode`, `rec_source`, `context`, `error`, `notice`, `notification`, `speaking`, `chats`, `chat_loaded`, `model`, `models_changed`, `api_config`, `model_pull`, `audio_devices`, `reset`). Событие `notification` содержит `kind` (`alarm`/`timer`/`pomodoro`/`reminder`/`meeting`/`todo`/`habit`), `title`, `text`, `speak`, `voice`, `sound`, `sound_kind`, `ref_id`, `created_at`.
+- `GET /api/organizer` — снимок планировщика: активные будильники, таймеры (с оставшимся временем), напоминания, события на 7 дней, открытые задачи, ближайшие уведомления, привычки и цели.
+- `GET /api/notifications?limit=50` — последние сработавшие уведомления планировщика (до 200).
 - `GET /api/health` — состояние (`mode`, `rec_source`, `speaking`, `tts_enabled`, `think`, `web_enabled`, `web_available`, `api_configured`, `api_base_url`, `api_key` — маска, `context_used`, `context_max`, `input_device`, `output_device`, `workspace`, `chat_id`, `permission` — всегда `null`, разрешения отключены, …).
 - `POST /api/context` `{"num_ctx": 65536}` — сохранить размер контекста (1024–4000000) в `settings.json` и применить к следующим запросам. Значение больше максимума активной модели отклоняется (`400` с указанием лимита модели). Ответ `{"ok": true, "context_max": 65536, "context_used": …}`, событие `context` рассылается всем клиентам.
 - `GET /api/audio/devices` — список микрофонов и устройств вывода PipeWire/PulseAudio (`inputs`/`outputs` с `id`, `label`, `is_default`) и сохранённый выбор (`input_device`, `output_device`).
@@ -399,6 +445,8 @@ flutter build linux --release
 | `VOICE_ASSISTANT_TTS_LENGTH_SCALE` | `1.0` | скорость речи (меньше — быстрее) |
 | `VOICE_ASSISTANT_SETTINGS` | `~/.config/voice-assistant/settings.json` | файл настроек (модель, `num_ctx`, `input_device`/`output_device`, переключатели озвучки и веб-поиска, параметры внешнего API) |
 | `VOICE_ASSISTANT_CHATS` | `~/.config/voice-assistant/chats.json` | файл истории чатов |
+| `VOICE_ASSISTANT_ORGANIZER` | `~/.config/voice-assistant/organizer.json` | файл планировщика и личных дел (будильники, таймеры, напоминания, календарь, задачи, заметки, покупки, привычки, цели) |
+| `VOICE_ASSISTANT_NOTIFY` | `1` | `0` — не показывать системные уведомления рабочего стола (звук, озвучка и событие `notification` остаются) |
 
 ### Контекст в RAM, модель целиком в GPU (для небольшой VRAM)
 
