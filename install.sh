@@ -13,6 +13,27 @@ MODEL_URL="https://huggingface.co/handy-computer/gigaam-v3-e2e-rnnt-gguf/resolve
 MODEL_SHA="78d63b47723b7f8d78c6113a6ef983b5a86e2a86f6c273e1f5cb6967b1c4467a"
 MODEL_ID="handy-computer/gigaam-v3-e2e-rnnt-gguf/gigaam-v3-e2e-rnnt-Q8_0.gguf"
 
+echo "==> Проверка Flutter-интерфейса"
+case "$(uname -m)" in
+    x86_64|amd64) FLUTTER_ARCH="x64" ;;
+    aarch64|arm64) FLUTTER_ARCH="arm64" ;;
+    *) FLUTTER_ARCH="$(uname -m)" ;;
+esac
+FLUTTER_BUNDLE="$PROJECT_DIR/flutter_app/build/linux/$FLUTTER_ARCH/release/bundle"
+if [ ! -x "$FLUTTER_BUNDLE/voice_assistant" ]; then
+    if command -v flutter >/dev/null 2>&1; then
+        echo "    собираю Flutter-приложение..."
+        (cd "$PROJECT_DIR/flutter_app" && flutter pub get && flutter build linux --release) || \
+            echo "    ВНИМАНИЕ: не удалось собрать Flutter-приложение"
+    else
+        echo "    ВНИМАНИЕ: Flutter-приложение ещё не собрано."
+        echo "    Установите Flutter SDK и выполните:"
+        echo "      cd \"$PROJECT_DIR/flutter_app\" && flutter pub get && flutter build linux --release"
+    fi
+else
+    echo "    Flutter-приложение готово: $FLUTTER_BUNDLE/voice_assistant"
+fi
+
 echo "==> 1/8 Handy"
 mkdir -p "$HANDY_DIR" "$HANDY_BIN_DIR"
 if [ ! -x "$HANDY_DIR/usr/bin/handy" ]; then
@@ -39,21 +60,6 @@ export LD_LIBRARY_PATH="$DIR/usr/lib/Handy:$DIR/usr/lib/x86_64-linux-gnu${LD_LIB
 exec "$DIR/usr/bin/handy" "$@"
 WRAP
 chmod +x "$HANDY_BIN_DIR/handy"
-
-# python3-gi-cairo (конвертер cairo.Context для GTK) — без root, наложением пакета gi
-if ! python3 -c "import sys; sys.path.insert(0, '$HOME/.local/opt/pyoverlay'); import gi, gi._gi_cairo" 2>/dev/null; then
-    echo "    настраиваю python3-gi-cairo (без root)..."
-    tmp="$(mktemp -d)"
-    (cd "$tmp" && apt-get download python3-gi-cairo >/dev/null 2>&1)
-    dpkg-deb -x "$tmp"/python3-gi-cairo*.deb "$tmp/x"
-    so="$(find "$tmp/x" -name '_gi_cairo*.so' | head -1)"
-    mkdir -p "$HOME/.local/opt/pyoverlay/gi"
-    for f in /usr/lib/python3/dist-packages/gi/*; do
-        ln -sfn "$f" "$HOME/.local/opt/pyoverlay/gi/$(basename "$f")"
-    done
-    cp "$so" "$HOME/.local/opt/pyoverlay/gi/$(basename "$so")"
-    rm -rf "$tmp"
-fi
 
 echo "==> 2/8 Модель GigaAM v3 E2E-RNN-T (Q8_0)"
 mkdir -p "$APP_DATA/models" "$APP_DATA/hooks"
@@ -160,7 +166,7 @@ if python3 -c "import sys; sys.path.insert(0, '$PROJECT_DIR'); import assistant_
 echo "==> 6/8 Хук транскрипции"
 cp "$PROJECT_DIR/hooks/transcription" "$APP_DATA/hooks/transcription"
 chmod +x "$APP_DATA/hooks/transcription" "$PROJECT_DIR/hooks/transcription" \
-    "$PROJECT_DIR/run.sh" "$PROJECT_DIR/app.py" "$PROJECT_DIR/rctrl-toggle.sh"
+    "$PROJECT_DIR/run.sh" "$PROJECT_DIR/engine.py" "$PROJECT_DIR/rctrl-toggle.sh"
 
 echo "==> 7/8 Ярлык в меню приложений"
 mkdir -p "$HOME/.local/share/applications"
@@ -168,12 +174,12 @@ cat > "$HOME/.local/share/applications/voice-assistant.desktop" <<DESK
 [Desktop Entry]
 Type=Application
 Name=Голосовой ассистент
-Comment=Голосовой ввод (Handy + GigaAM v3) и ornith-1.5:9b
+Comment=Голосовой ассистент (Flutter): Handy + GigaAM v3, Ollama и внешний API
 Exec=$PROJECT_DIR/run.sh
 Icon=audio-input-microphone
 Terminal=false
 Categories=AudioVideo;Audio;Utility;
-StartupWMClass=voice-assistant
+StartupWMClass=ru.ornit.voice_assistant
 DESK
 chmod +x "$HOME/.local/share/applications/voice-assistant.desktop" 2>/dev/null || true
 

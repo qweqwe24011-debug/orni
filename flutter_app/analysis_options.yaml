@@ -1,0 +1,9 @@
+# Статический анализ Flutter-приложения.
+analyzer:
+  exclude:
+    - build/**
+    - linux/**
+
+linter:
+  rules:
+    # prefer_single_quotes: true
