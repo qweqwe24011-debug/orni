@@ -32,6 +32,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
   bool _apiError = false;
   bool _showKey = false;
   String? _busyModel;
+  String? _deletingModel;
+  String? _modelStatus;
+  bool _modelError = false;
   bool _installBusy = false;
 
   bool _contextBusy = false;
@@ -90,9 +93,20 @@ class _SettingsDialogState extends State<SettingsDialog> {
       });
       return;
     }
-    if (value < 1024 || value > 2097152) {
+    if (value < _kMinContext || value > _kMaxContext) {
       setState(() {
-        _contextStatus = 'Допустимый размер контекста — от 1024 до 2097152 токенов.';
+        _contextStatus = 'Допустимый размер контекста — от ${_groupNum(_kMinContext)} '
+            'до ${_groupNum(_kMaxContext)} токенов.';
+        _contextError = true;
+      });
+      return;
+    }
+    final limit = widget.store.activeModelContextLimit;
+    if (limit > 0 && value > limit) {
+      setState(() {
+        final active = widget.store.model;
+        _contextStatus = 'Модель $active поддерживает максимум '
+            '${_groupNum(limit)} токенов контекста.';
         _contextError = true;
       });
       return;
@@ -108,7 +122,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
       _contextBusy = false;
       _contextCtrl.text = '${widget.store.contextMax}';
       if (err == null) {
-        _contextStatus = 'Сохранено: ${widget.store.contextMax} токенов. '
+        _contextStatus = 'Сохранено: ${_groupNum(widget.store.contextMax)} токенов. '
             'Применится к следующим запросам.';
         _contextError = false;
       } else {
@@ -212,7 +226,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 
   Future<void> _selectModel(String name) async {
-    if (_busyModel != null) return;
+    if (_busyModel != null || _deletingModel != null) return;
     setState(() => _busyModel = name);
     final ok = await widget.store.selectModel(name);
     if (!mounted) return;
@@ -220,6 +234,31 @@ class _SettingsDialogState extends State<SettingsDialog> {
       _busyModel = null;
       if (!ok) {
         _apiStatus = null;
+      }
+    });
+  }
+
+  Future<void> _deleteModel(String name) async {
+    if (_deletingModel != null || _busyModel != null) return;
+    setState(() {
+      _deletingModel = name;
+      _modelStatus = 'Удаляю модель $name…';
+      _modelError = false;
+    });
+    final err = await widget.store.deleteModel(name);
+    if (!mounted) return;
+    setState(() {
+      _deletingModel = null;
+      if (err == null) {
+        _modelStatus = 'Модель удалена: $name';
+        _modelError = false;
+        final active = widget.store.model;
+        if (active.isNotEmpty) {
+          _contextCtrl.text = '${widget.store.contextMax}';
+        }
+      } else {
+        _modelStatus = err;
+        _modelError = true;
       }
     });
   }
@@ -489,7 +528,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
     return _card(
       title: 'МОДЕЛЬ',
       hint: 'Активная модель для ответов и вызова инструментов. '
-          'Модели внешнего API помечены значком API.',
+          'У каждой модели показан максимальный контекст; установленные модели '
+          'Ollama можно удалить. Модели внешнего API помечены значком API.',
       children: [
         Row(
           children: [
@@ -530,13 +570,26 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   _ModelRow(
                     model: list[i],
                     selected: list[i].name == s.model,
-                    busy: _busyModel == list[i].name,
+                    busy: _busyModel == list[i].name ||
+                        _deletingModel == list[i].name,
                     onTap: () => _selectModel(list[i].name),
+                    onDelete: () => _deleteModel(list[i].name),
                   ),
                 ],
               ],
             ),
           ),
+        if (_modelStatus != null) ...[
+          const SizedBox(height: 9),
+          Text(
+            _modelStatus!,
+            style: TextStyle(
+              color: _modelError ? AppColors.textSoft : AppColors.textDim,
+              fontSize: 11.5,
+              height: 1.4,
+            ),
+          ),
+        ],
         const SizedBox(height: 10),
         Row(
           children: [
@@ -578,10 +631,15 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 
   Widget _buildContextCard(AssistantStore s) {
+    final limit = s.activeModelContextLimit;
+    final limitLabel = limit > 0
+        ? '${_groupNum(limit)} токенов'
+        : 'не указан API (допустимо до ${_groupNum(_kMaxContext)})';
     return _card(
       title: 'РАЗМЕР КОНТЕКСТА',
       hint: 'Сколько токенов истории и ответа может учитывать модель. '
-          'Сейчас: ${s.contextMax}. Для локальных моделей передаётся в num_ctx, '
+          'Сейчас: ${_groupNum(s.contextMax)}. Активная модель: ${s.model.isEmpty ? '—' : s.model} · '
+          'максимум: $limitLabel. Для локальных моделей передаётся в num_ctx, '
           'для внешнего API используется как предел отображения и обрезки истории.',
       children: [
         Row(
@@ -616,9 +674,19 @@ class _SettingsDialogState extends State<SettingsDialog> {
           spacing: 6,
           runSpacing: 6,
           children: [
-            for (final preset in const [4096, 8192, 16384, 32768, 65536, 131072])
+            for (final preset in const [
+              4096,
+              8192,
+              16384,
+              32768,
+              65536,
+              131072,
+              262144,
+              1000000,
+              4000000,
+            ])
               _SmallButton(
-                label: '$preset',
+                label: _groupNum(preset),
                 icon: Icons.tune_rounded,
                 onTap: _contextBusy
                     ? null
@@ -1038,12 +1106,14 @@ class _ModelRow extends StatefulWidget {
   final bool selected;
   final bool busy;
   final VoidCallback onTap;
+  final VoidCallback onDelete;
 
   const _ModelRow({
     required this.model,
     required this.selected,
     required this.busy,
     required this.onTap,
+    required this.onDelete,
   });
 
   @override
@@ -1052,18 +1122,82 @@ class _ModelRow extends StatefulWidget {
 
 class _ModelRowState extends State<_ModelRow> {
   bool _hover = false;
+  bool _confirmDelete = false;
+  bool _deleteHover = false;
+
+  @override
+  void didUpdateWidget(covariant _ModelRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.model.name != widget.model.name) {
+      _confirmDelete = false;
+    }
+  }
+
+  Widget _deleteControl() {
+    if (widget.model.isApi) return const SizedBox.shrink();
+    if (_confirmDelete) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            'Удалить?',
+            style: TextStyle(color: AppColors.textDim, fontSize: 10.5),
+          ),
+          const SizedBox(width: 4),
+          _InlineAction(
+            label: 'Да',
+            onTap: widget.busy
+                ? null
+                : () {
+                    setState(() => _confirmDelete = false);
+                    widget.onDelete();
+                  },
+          ),
+          const SizedBox(width: 2),
+          _InlineAction(
+            label: 'Нет',
+            onTap: () => setState(() => _confirmDelete = false),
+          ),
+        ],
+      );
+    }
+    return Tooltip(
+      message: 'Удалить модель',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _deleteHover = true),
+        onExit: (_) => setState(() => _deleteHover = false),
+        child: GestureDetector(
+          onTap: widget.busy
+              ? null
+              : () => setState(() => _confirmDelete = true),
+          behavior: HitTestBehavior.opaque,
+          child: Padding(
+            padding: const EdgeInsets.all(5),
+            child: Icon(
+              Icons.delete_outline_rounded,
+              size: 15,
+              color: _deleteHover ? AppColors.textSoft : AppColors.textFaint,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final m = widget.model;
     final meta = <String>[];
-    if (m.isApi) {
-      meta.add('API');
-      if (m.contextLength > 0) meta.add('${_fmtCtx(m.contextLength)} ctx');
-    } else {
+    if (!m.isApi) {
       if (m.parameterSize.isNotEmpty) meta.add(m.parameterSize);
       if (m.size > 0) meta.add(_fmtBytes(m.size));
     }
+    meta.add(
+      m.contextLength > 0
+          ? 'контекст ${_groupNum(m.contextLength)}'
+          : 'контекст —',
+    );
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hover = true),
@@ -1072,7 +1206,7 @@ class _ModelRowState extends State<_ModelRow> {
         onTap: widget.busy ? null : widget.onTap,
         behavior: HitTestBehavior.opaque,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
           color: widget.selected
               ? AppColors.active
               : (_hover ? AppColors.surfaceHigh : Colors.transparent),
@@ -1125,29 +1259,82 @@ class _ModelRowState extends State<_ModelRow> {
                 ),
               ),
               if (widget.busy)
-                const SizedBox(
-                  width: 12,
-                  height: 12,
-                  child: CircularProgressIndicator(strokeWidth: 1.4),
-                )
-              else if (m.isApi)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: AppColors.borderStrong),
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 6),
+                  child: SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 1.4),
                   ),
-                  child: const Text(
-                    'API',
-                    style: TextStyle(
-                      color: AppColors.textDim,
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.6,
+                )
+              else ...[
+                _deleteControl(),
+                if (m.isApi) ...[
+                  const SizedBox(width: 4),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: AppColors.borderStrong),
+                    ),
+                    child: const Text(
+                      'API',
+                      style: TextStyle(
+                        color: AppColors.textDim,
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.6,
+                      ),
                     ),
                   ),
-                ),
+                ],
+              ],
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _InlineAction extends StatefulWidget {
+  final String label;
+  final VoidCallback? onTap;
+
+  const _InlineAction({required this.label, this.onTap});
+
+  @override
+  State<_InlineAction> createState() => _InlineActionState();
+}
+
+class _InlineActionState extends State<_InlineAction> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.onTap != null;
+    return MouseRegion(
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+          decoration: BoxDecoration(
+            color: enabled && _hover ? AppColors.hover : Colors.transparent,
+            borderRadius: BorderRadius.circular(5),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Text(
+            widget.label,
+            style: TextStyle(
+              color: enabled ? AppColors.textSoft : AppColors.textGhost,
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ),
       ),
@@ -1410,11 +1597,15 @@ String _fmtBytes(int bytes) {
   return '$s ${units[i]}';
 }
 
-String _fmtCtx(int ctx) {
-  if (ctx >= 1000000) {
-    final v = ctx / 1000000;
-    return v == v.roundToDouble() ? '${v.toStringAsFixed(0)}M' : '${v.toStringAsFixed(1)}M';
+String _groupNum(int value) {
+  final s = value.abs().toString();
+  final b = StringBuffer();
+  for (var i = 0; i < s.length; i++) {
+    if (i > 0 && (s.length - i) % 3 == 0) b.write(' ');
+    b.write(s[i]);
   }
-  if (ctx >= 1000) return '${(ctx / 1000).round()}K';
-  return ctx.toString();
+  return value < 0 ? '-${b.toString()}' : b.toString();
 }
+
+const int _kMinContext = 1024;
+const int _kMaxContext = 4000000;

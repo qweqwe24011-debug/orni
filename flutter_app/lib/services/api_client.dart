@@ -177,6 +177,9 @@ class EngineApi {
   Future<Map<String, dynamic>> pullModel(String model) =>
       postJson('/api/models/pull', {'model': model}, timeout: const Duration(seconds: 10));
 
+  Future<Map<String, dynamic>> deleteModel(String model) =>
+      postJson('/api/models/delete', {'model': model}, timeout: const Duration(seconds: 90));
+
   Future<Map<String, dynamic>> setContext(int numCtx) =>
       postJson('/api/context', {'num_ctx': numCtx}, timeout: const Duration(seconds: 10));
 

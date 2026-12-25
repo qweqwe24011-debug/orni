@@ -41,116 +41,98 @@ class _ComposerState extends State<Composer> {
         color: AppColors.sidebar,
         border: Border(top: BorderSide(color: AppColors.borderSoft, width: 1)),
       ),
-      padding: const EdgeInsets.fromLTRB(24, 10, 24, 12),
+      padding: const EdgeInsets.fromLTRB(24, 6, 24, 10),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           SizedBox(
-            height: 24,
-            child: _StatusLine(store: store),
+            height: 20,
+            child: Tooltip(
+              message: 'Правый Ctrl — запись  ·  Esc — остановить',
+              child: _StatusLine(store: store),
+            ),
           ),
-          const SizedBox(height: 2),
-          Row(
-            children: [
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 18),
-                    child: Text(
-                      'Esc — остановить',
-                      textAlign: TextAlign.right,
-                      style: TextStyle(
-                        color: AppColors.textFaint,
-                        fontSize: 10.5,
-                        fontFamily: kMonoFont,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              RecordButton(
-                mode: store.mode,
-                speaking: store.speaking,
-                onTap: store.toggle,
-              ),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 18),
-                    child: Text(
-                      'Правый Ctrl — запись',
-                      style: TextStyle(
-                        color: AppColors.textFaint,
-                        fontSize: 10.5,
-                        fontFamily: kMonoFont,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 600),
-            child: SizedBox(
-              height: 36,
-              child: TextField(
-                controller: _text,
-                focusNode: _focus,
-                style: const TextStyle(
-                  color: AppColors.text,
-                  fontSize: 13,
-                ),
-                cursorColor: AppColors.textSoft,
-                textInputAction: TextInputAction.send,
-                onSubmitted: (_) => _send(),
-                decoration: InputDecoration(
-                  hintText: 'Написать текстом…',
-                  hintStyle: const TextStyle(
-                    color: AppColors.textGhost,
-                    fontSize: 12.5,
-                  ),
-                  filled: true,
-                  fillColor: AppColors.surface,
-                  contentPadding: const EdgeInsets.only(left: 14, right: 6),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(18),
-                    borderSide: const BorderSide(color: AppColors.border),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(18),
-                    borderSide: const BorderSide(color: AppColors.borderStrong),
-                  ),
-                  suffixIcon: Tooltip(
-                    message: 'Отправить (Enter)',
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.click,
-                      onEnter: (_) => setState(() => _sendHover = true),
-                      onExit: (_) => setState(() => _sendHover = false),
-                      child: GestureDetector(
-                        onTap: _send,
-                        behavior: HitTestBehavior.opaque,
-                        child: Padding(
-                          padding: const EdgeInsets.all(8),
-                          child: Icon(
-                            Icons.arrow_upward_rounded,
-                            size: 17,
-                            color: _sendHover
-                                ? AppColors.text
-                                : AppColors.textDim,
+          const SizedBox(height: 4),
+          Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: SizedBox(
+                      height: 38,
+                      child: TextField(
+                        controller: _text,
+                        focusNode: _focus,
+                        style: const TextStyle(
+                          color: AppColors.text,
+                          fontSize: 13,
+                        ),
+                        cursorColor: AppColors.textSoft,
+                        textInputAction: TextInputAction.send,
+                        onSubmitted: (_) => _send(),
+                        decoration: InputDecoration(
+                          hintText: 'Написать текстом…',
+                          hintStyle: const TextStyle(
+                            color: AppColors.textGhost,
+                            fontSize: 12.5,
+                          ),
+                          filled: true,
+                          fillColor: AppColors.surface,
+                          contentPadding:
+                              const EdgeInsets.only(left: 14, right: 6),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(18),
+                            borderSide:
+                                const BorderSide(color: AppColors.border),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(18),
+                            borderSide: const BorderSide(
+                              color: AppColors.borderStrong,
+                            ),
+                          ),
+                          suffixIcon: Tooltip(
+                            message: 'Отправить (Enter)',
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              onEnter: (_) =>
+                                  setState(() => _sendHover = true),
+                              onExit: (_) =>
+                                  setState(() => _sendHover = false),
+                              child: GestureDetector(
+                                onTap: _send,
+                                behavior: HitTestBehavior.opaque,
+                                child: Padding(
+                                  padding: const EdgeInsets.all(8),
+                                  child: Icon(
+                                    Icons.arrow_upward_rounded,
+                                    size: 17,
+                                    color: _sendHover
+                                        ? AppColors.text
+                                        : AppColors.textDim,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          suffixIconConstraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
                           ),
                         ),
                       ),
                     ),
                   ),
-                  suffixIconConstraints: const BoxConstraints(
-                    minWidth: 36,
-                    minHeight: 36,
+                  const SizedBox(width: 10),
+                  RecordButton(
+                    mode: store.mode,
+                    speaking: store.speaking,
+                    onTap: store.toggle,
+                    size: 52,
                   ),
-                ),
+                ],
               ),
             ),
           ),

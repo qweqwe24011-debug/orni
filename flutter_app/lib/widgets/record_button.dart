@@ -8,12 +8,14 @@ class RecordButton extends StatefulWidget {
   final String mode;
   final bool speaking;
   final VoidCallback onTap;
+  final double size;
 
   const RecordButton({
     super.key,
     required this.mode,
     required this.speaking,
     required this.onTap,
+    this.size = 56,
   });
 
   @override
@@ -68,12 +70,13 @@ class _RecordButtonState extends State<RecordButton>
           onTap: widget.onTap,
           behavior: HitTestBehavior.opaque,
           child: SizedBox(
-            width: 82,
-            height: 82,
+            width: widget.size,
+            height: widget.size,
             child: AnimatedBuilder(
               animation: _c,
               builder: (context, _) {
                 final t = _c.value;
+                final inner = widget.size * 0.71;
                 return CustomPaint(
                   painter: _RingPainter(
                     mode: widget.mode,
@@ -87,8 +90,8 @@ class _RecordButtonState extends State<RecordButton>
                       curve: Curves.easeOut,
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 200),
-                        width: 58,
-                        height: 58,
+                        width: inner,
+                        height: inner,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
                           color: _recording || _busy
@@ -114,7 +117,9 @@ class _RecordButtonState extends State<RecordButton>
                         ),
                         child: Icon(
                           _icon,
-                          size: _waiting ? 22 : 26,
+                          size: _waiting
+                              ? widget.size * 0.27
+                              : widget.size * 0.32,
                           color: _recording || _busy
                               ? AppColors.text
                               : AppColors.textSoft,

@@ -101,12 +101,12 @@ class _ChatFeedState extends State<ChatFeed> {
         controller: _scroll,
         child: ListView.builder(
           controller: _scroll,
-          padding: const EdgeInsets.fromLTRB(28, 22, 28, 26),
+          padding: const EdgeInsets.fromLTRB(26, 14, 26, 16),
           itemCount: total,
           itemBuilder: (context, index) {
             if (index < store.messages.length) {
               return Padding(
-                padding: const EdgeInsets.only(bottom: 22),
+                padding: const EdgeInsets.only(bottom: 18),
                 child: _MessageBubble(message: store.messages[index]),
               );
             }

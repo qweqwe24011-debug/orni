@@ -83,6 +83,16 @@ class AssistantStore extends ChangeNotifier {
     return model.isEmpty ? 'Модель не выбрана' : model;
   }
 
+  ModelInfo? get activeModel {
+    for (final m in models) {
+      if (m.name == model) return m;
+    }
+    return null;
+  }
+
+  /// Максимальный контекст активной модели (0 — неизвестен).
+  int get activeModelContextLimit => activeModel?.contextLength ?? 0;
+
   String get modelChipLabel {
     if (model.startsWith('api:')) {
       final id = model.substring(4);
@@ -636,6 +646,33 @@ class AssistantStore extends ChangeNotifier {
         ok: false,
       );
       _safeNotify();
+      return e.toString();
+    }
+  }
+
+  Future<String?> deleteModel(String name) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return 'Не указано имя модели';
+    try {
+      final res = await api.deleteModel(clean);
+      if (res['ok'] != true) {
+        return (res['error'] ?? 'Не удалось удалить модель').toString();
+      }
+      final switched = (res['switched_to'] ?? '').toString().trim();
+      final current = (res['current'] ?? '').toString().trim();
+      if (current.isNotEmpty) model = current;
+      await _refreshModelsQuiet();
+      try {
+        final h = await api.health(timeout: const Duration(seconds: 3));
+        _applyHealth(h);
+      } catch (_) {}
+      if (switched.isNotEmpty) {
+        notice = 'Модель $clean удалена, активной выбрана $switched';
+        noticeSeq++;
+      }
+      _safeNotify();
+      return null;
+    } catch (e) {
       return e.toString();
     }
   }

@@ -64,7 +64,7 @@ API_MODELS_TIMEOUT = float(os.environ.get("VOICE_ASSISTANT_API_MODELS_TIMEOUT", 
 NUM_CTX_DEFAULT = int(os.environ.get("VOICE_ASSISTANT_NUM_CTX", "32768"))
 NUM_CTX = NUM_CTX_DEFAULT  # совместимость
 NUM_CTX_MIN = 1024
-NUM_CTX_MAX = 2097152
+NUM_CTX_MAX = 4_000_000
 MODEL_RETRY_ATTEMPTS = max(1, min(int(os.environ.get("VOICE_ASSISTANT_RETRY_ATTEMPTS", "4")), 10))
 MODEL_RETRY_DELAY = max(0.2, float(os.environ.get("VOICE_ASSISTANT_RETRY_DELAY", "1.5")))
 PORT = int(os.environ.get("VOICE_ASSISTANT_PORT", "8765"))
@@ -1705,6 +1705,46 @@ def _default_upload_filename(model: str) -> str:
     return base + ".gguf"
 
 
+_MODEL_CTX_CACHE: dict[tuple[str, str, str], int] = {}
+_MODEL_CTX_CACHE_LOCK = threading.Lock()
+
+
+def _fetch_ollama_model_context(base_url: str, name: str, timeout: float = 1.5) -> int:
+    """Максимальный контекст модели Ollama из /api/show (model_info)."""
+    try:
+        req = urllib.request.Request(
+            base_url + "/api/show",
+            data=json.dumps({"model": name}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    mi = data.get("model_info")
+    if not isinstance(mi, dict):
+        return 0
+    arch = str(mi.get("general.architecture") or "").strip()
+    candidates: list[str] = []
+    if arch:
+        candidates.append(f"{arch}.context_length")
+    candidates.append("context_length")
+    for key in mi:
+        ks = str(key)
+        if ks.endswith(".context_length") and "original_context_length" not in ks and ks not in candidates:
+            candidates.append(ks)
+    for key in candidates:
+        try:
+            val = int(mi.get(key) or 0)
+        except Exception:
+            continue
+        if val > 0:
+            return val
+    return 0
+
+
 class VoiceAssistantController:
     """Состояние диалога, голосовая активация, запись и потоковая генерация Ollama."""
 
@@ -1960,6 +2000,13 @@ class VoiceAssistantController:
                 f"размер контекста должен быть от {NUM_CTX_MIN} до {NUM_CTX_MAX} токенов"
             )
         with self.lock:
+            active_model = self.model
+        limit = self._model_context_limit(active_model)
+        if limit > 0 and n > limit:
+            raise ValueError(
+                f"модель {active_model} поддерживает максимум {limit} токенов контекста"
+            )
+        with self.lock:
             self.context_max = n
             self.context_used = min(self.context_used, n)
             used = self.context_used
@@ -2114,12 +2161,23 @@ class VoiceAssistantController:
             if not name:
                 continue
             det = m.get("details") if isinstance(m.get("details"), dict) else {}
+            modified = str(m.get("modified_at") or "")
+            cache_key = (base_url, name, modified)
+            with _MODEL_CTX_CACHE_LOCK:
+                ctx_len = _MODEL_CTX_CACHE.get(cache_key)
+            if ctx_len is None:
+                ctx_len = _fetch_ollama_model_context(base_url, name)
+                with _MODEL_CTX_CACHE_LOCK:
+                    if len(_MODEL_CTX_CACHE) > 256:
+                        _MODEL_CTX_CACHE.clear()
+                    _MODEL_CTX_CACHE[cache_key] = ctx_len
             out.append({
                 "name": name,
                 "size": int(m.get("size") or 0),
                 "parameter_size": str(det.get("parameter_size") or ""),
                 "quantization": str(det.get("quantization_level") or ""),
                 "capabilities": list(m.get("capabilities") or []),
+                "context_length": ctx_len,
             })
         return out
 
@@ -2182,11 +2240,21 @@ class VoiceAssistantController:
 
         arch = raw.get("architecture") if isinstance(raw.get("architecture"), dict) else {}
         topology = raw.get("topology") if isinstance(raw.get("topology"), dict) else {}
+        top_provider = raw.get("top_provider") if isinstance(raw.get("top_provider"), dict) else {}
+        limits = raw.get("limits") if isinstance(raw.get("limits"), dict) else {}
         ctx = _int(
             raw.get("context_length")
             or raw.get("context_window")
-            or topology.get("context_length")
             or raw.get("max_context_length")
+            or raw.get("max_input_tokens")
+            or raw.get("input_token_limit")
+            or raw.get("context_size")
+            or raw.get("context")
+            or topology.get("context_length")
+            or top_provider.get("context_length")
+            or limits.get("context_length")
+            or limits.get("context")
+            or limits.get("max_input_tokens")
         )
         display = str(raw.get("display_name") or raw.get("name") or model_id)
         caps = ["completion"]
@@ -2443,7 +2511,104 @@ class VoiceAssistantController:
             self.model = name
         _save_model(name)
         self.emit("model", name)
+        # Ограничить контекст максимумом новой модели, чтобы не отправлять
+        # Ollama/API значение, которое она не поддерживает.
+        limit = self._model_context_limit(name)
+        if limit > 0:
+            with self.lock:
+                clamped = self.context_max > limit
+                if clamped:
+                    self.context_max = limit
+                    self.context_used = min(self.context_used, limit)
+                used, new_max = self.context_used, self.context_max
+            if clamped:
+                _save_setting("num_ctx", new_max)
+                self.emit("context", (used, new_max))
         return True
+
+    def _find_model_server(self, name: str) -> tuple[str | None, dict]:
+        for base in (LOCAL_OLLAMA_URL, OLLAMA_URL):
+            for m in self._fetch_models(base, timeout=1.5):
+                if m.get("name") == name:
+                    return base, m
+        return None, {}
+
+    def _model_context_limit(self, name: str) -> int:
+        name = str(name or "").strip()
+        if not name:
+            return 0
+        if name.startswith(API_MODEL_PREFIX):
+            mid = name[len(API_MODEL_PREFIX):].strip()
+            with self.lock:
+                cached = [dict(m) for m in self._api_models]
+                cloud = self.api_model
+            for m in cached:
+                if str(m.get("id") or "") == mid or str(m.get("name") or "") == name:
+                    try:
+                        return max(0, int(m.get("context_length") or 0))
+                    except Exception:
+                        return 0
+            if cloud == mid:
+                try:
+                    return max(0, int(self._api_model_entry(mid, {}).get("context_length") or 0))
+                except Exception:
+                    return 0
+            return 0
+        _base, info = self._find_model_server(name)
+        try:
+            return max(0, int(info.get("context_length") or 0))
+        except Exception:
+            return 0
+
+    def delete_model(self, name: str) -> dict:
+        """Удалить установленную модель Ollama. Активную модель переключает на другую."""
+        raw = str(name or "").strip()
+        if not raw:
+            raise ValueError("не указано имя модели")
+        if raw.startswith(API_MODEL_PREFIX):
+            raise ValueError("модели внешнего API нельзя удалить")
+        base, _info = self._find_model_server(raw)
+        if not base:
+            raise ValueError(f"модель {raw} не найдена")
+        payload = json.dumps({"model": raw, "name": raw}).encode("utf-8")
+        req = urllib.request.Request(
+            base.rstrip("/") + "/api/delete",
+            data=payload,
+            method="DELETE",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode("utf-8", "replace")
+                msg = _extract_api_error(body) or body
+            except Exception:
+                msg = str(e)
+            raise RuntimeError(f"Ollama не смогла удалить модель ({e.code}): {msg}")
+        except Exception as e:
+            raise RuntimeError(f"ошибка удаления модели: {e}")
+        switched = ""
+        with self.lock:
+            was_active = self.model == raw
+        if was_active:
+            remaining: list[str] = []
+            for srv in (LOCAL_OLLAMA_URL, OLLAMA_URL):
+                for m in self._fetch_models(srv, timeout=2.0):
+                    nm = str(m.get("name") or "")
+                    if nm and nm != raw and nm not in remaining:
+                        remaining.append(nm)
+            if remaining:
+                switched = remaining[0]
+                self.set_model(switched)
+        self.emit("models_changed", None)
+        return {
+            "ok": True,
+            "model": raw,
+            "current": self.model,
+            "switched_to": switched,
+        }
 
     def pull_model(self, name: str) -> bool:
         name = str(name or "").strip()
@@ -4895,6 +5060,19 @@ class _HookHandler(BaseHTTPRequestHandler):
                 data = {}
             ok = c.pull_model(str(data.get("model") or ""))
             self._send(202 if ok else 409, {"ok": ok})
+        elif self.path == "/api/models/delete":
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                data = {}
+            model_name = str((data or {}).get("model") or "").strip()
+            try:
+                result = c.delete_model(model_name)
+                self._send(200, result)
+            except ValueError as e:
+                self._send(400, {"ok": False, "error": str(e)})
+            except Exception as e:
+                self._send(500, {"ok": False, "error": str(e)})
         elif self.path == "/api/context":
             try:
                 data = json.loads(body.decode("utf-8") or "{}")
