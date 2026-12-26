@@ -36,6 +36,7 @@ import xml.etree.ElementTree as ET
 
 import organizer as _organizer
 import system_tools as _system_tools
+import device_tools as _device_tools
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 HELPERS_DIR = os.path.join(PROJECT_DIR, "helpers")
@@ -433,7 +434,8 @@ def system_context(extra_roots=None, web_enabled: bool = False) -> str:
         "make_dir, move_path, delete_path, run_python, run_command, "
         "read_image, ocr_image, take_screenshot, document, archive, clipboard, "
         "alarm, timer, stopwatch, reminder, calendar, todo, notes, shopping, "
-        "habits, goals, power, media, apps, recording, system, packages, printer"
+        "habits, goals, power, media, apps, recording, system, packages, printer, "
+        "network, router, ssh, smarthome, tv, bluetooth, transfer"
     )
     if web_enabled:
         tools_line += ", web_search, web_fetch"
@@ -532,7 +534,21 @@ def system_context(extra_roots=None, web_enabled: bool = False) -> str:
         "соответствующий инструмент без подтверждения; если действие требует прав root (apt, "
         "системный flatpak) инструмент сам использует sudo -n или pkexec. Если принтер, сканер, "
         "яркость или медиаплеер недоступны, честно сообщи ошибку из результата инструмента. "
-        "Записи сохраняются в рабочую папку recordings/, сканы — в scans/."
+        "Записи сохраняются в рабочую папку recordings/, сканы — в scans/.\n"
+        "10. Сеть и устройства: network (кто в локальной сети, IP/MAC, имена, mDNS, открытые "
+        "порты, состояние сети, разрешение имён), router (роутер Keenetic/OpenWrt: клиенты, "
+        "Wi-Fi вкл/выкл/перезапуск, гостевой режим, перезагрузка), ssh (SSH/Telnet-хосты и "
+        "выполнение команд на другом устройстве), smarthome (Home Assistant: свет, розетки, "
+        "климат, датчики, сцены; MQTT; Zigbee2MQTT), tv (телевизоры и колонки: поиск DLNA/"
+        "Chromecast, управление, ИК-пульт irsend, HDMI-CEC), bluetooth (статус, сканирование, "
+        "подключение/отключение наушников и колонок, сопряжение, отправка и приём файлов), "
+        "transfer (передача файлов на телефон/ТВ/ПК и обратно через KDE Connect, ADB, SMB, SCP). "
+        "Пароли и токены устройств сохраняй через action=save — инструмент хранит их только в "
+        "локальном ~/.config/voice-assistant/devices.json (права 600) и не выводит в ответах; "
+        "никогда не пересказывай пароли/токены. Все действия с сетью и устройствами выполняй "
+        "сразу, без подтверждения; если устройство не настроено или утилита недоступна — "
+        "честно сообщи ошибку инструмента. Принятые файлы сохраняются в рабочую папку "
+        "transfers/, по Bluetooth — в bluetooth/."
     )
 
 
@@ -3035,6 +3051,11 @@ for _sys_tool_name in _system_tools.TOOL_NAMES:
         lambda args, _ctx=None, _name=_sys_tool_name: _system_tools.execute_tool(_name, args)
     )
 
+for _dev_tool_name in _device_tools.TOOL_NAMES:
+    _EXECUTORS[_dev_tool_name] = (
+        lambda args, _ctx=None, _name=_dev_tool_name: _device_tools.execute_tool(_name, args)
+    )
+
 
 def action_label(name: str, args: dict) -> str:
     """Короткое описание действия для строки статуса в интерфейсе."""
@@ -3232,6 +3253,8 @@ def action_label(name: str, args: dict) -> str:
         return "смотрю цели"
     if name in _system_tools.TOOL_NAMES:
         return _system_tools.action_label(name, args)
+    if name in _device_tools.TOOL_NAMES:
+        return _device_tools.action_label(name, args)
     return f"инструмент {name}"
 
 
@@ -3772,7 +3795,7 @@ def _schemas() -> list[dict]:
             },
             ["action"],
         ),
-    ] + _system_tools.get_schemas()
+    ] + _system_tools.get_schemas() + _device_tools.get_schemas()
 
 
 TOOL_SCHEMAS = _schemas()

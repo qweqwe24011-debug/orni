@@ -246,6 +246,58 @@ flutter build linux --release
       `scanners` (`scanimage -L`), `scan` (`format=png|jpeg|tiff|pdf|pnm`, `resolution`, `mode`,
       `source`, `pages` для многостраничного сканирования). Сканы сохраняются в
       `~/ornit-workspace/scans/`.
+  - **Сеть, устройства и умный дом** (`device_tools.py`, всё выполняется сразу, без подтверждений;
+    пароли и токены хранятся только локально в `~/.config/voice-assistant/devices.json` с правами
+    600 — путь меняется переменной `VOICE_ASSISTANT_DEVICES` — и никогда не возвращаются в ответах):
+    - `network` — локальная сеть: `status` (интерфейсы, IPv4/MAC, скорость, шлюз, DNS, текущий
+      Wi-Fi), `scan` (устройства в подсети: ARP/neighbors, ping-sweep, mDNS/Avahi, nmap/arp-scan при
+      наличии, затем TCP-проверка; `subnet`, `timeout`, `limit`, `no_nmap`), `neighbors` (таблица
+      ARP/соседей с именами и MAC), `ports` (`target`, `ports` — `22,80,443`, `1-1024` или
+      `ssh,http,https`; `timeout`), `resolve` (`host` — IP/имя, обратное разрешение, mDNS).
+    - `router` — роутеры **Keenetic** (RCI: challenge + MD5-авторизация) и **OpenWrt** (ubus
+      JSON-RPC, запасной путь — SSH + `uci`): `save`, `status`, `clients` (`all`, `limit`), `wifi_list`,
+      `wifi_on/wifi_off/wifi_toggle/wifi_restart`, `guest_on/guest_off` (`ssid`,
+      `interface`/`guest_interface`), `reboot` (`delay` для OpenWrt), `remove`. Учётные данные —
+      `type=keenetic|openwrt`, `url`/`host`, `username`, `password`, `insecure`, `transport`,
+      `ssh_host/ssh_user/ssh_password/ssh_key/ssh_port`.
+    - `ssh` — SSH/Telnet-подключение и выполнение команд: `hosts` (список сохранённых),
+      `save` (`name`, `host` или `user@host`, `user`, `protocol=ssh|telnet`, `port`, `password` или
+      `key`), `remove`, `run` (`name`/`host`, `command`, `stdin`, `timeout`), `test` (проверка
+      доступности/входа). SSH — OpenSSH с временным `SSH_ASKPASS` (пароль не попадает в аргументы
+      и удаляется после запуска); Telnet — встроенный клиент с обработкой IAC. Сохранённые хосты
+      можно использовать и для OpenWrt.
+    - `smarthome` — умный дом: `save`/`status`/`remove` для **Home Assistant** (`ha_url`,
+      `ha_token`: REST API `/api/states`, `/api/services/*`), **MQTT** (`mqtt_host`, `mqtt_port`,
+      `mqtt_username`, `mqtt_password`, `mqtt_tls`, `insecure`, встроенный MQTT-клиент) и
+      **Zigbee2MQTT** (`zigbee_prefix`); действия `devices` (`domain`, `query`, `limit`), `get`,
+      `turn_on`/`turn_off`/`toggle` (`entity_id`, `entities`), `set` (яркость `brightness` в %,
+      `color_temp_k`/`color_temp`, `rgb_color`, `temperature`, `mode`, `position`, `volume`,
+      `source`, `percentage`, `state`, `transition`), `service` (`domain`, `service`, `data`),
+      `mqtt_publish` (`topic`, `payload`, `qos`, `retain`), `mqtt_subscribe` (`topic`, `count`,
+      `timeout`), `zigbee_set` (`device`, `state`/`brightness`/…), `zigbee_get` (`device`).
+    - `tv` — телевизоры и колонки: `discover` (SSDP/UPnP MediaRenderer и mDNS/Avahi Chromecast,
+      AirPlay), `devices`, `save`/`remove`, `status`; DLNA/UPnP (`cast`/`play` с `url`/`uri`,
+      `pause`, `stop`, `next`, `previous`, `seek`, `volume_get/set/up/down`, `mute/unmute`);
+      Chromecast Cast v2 (`cast`, `play`, `pause`, `stop`, `next/previous` через очередь, `seek`,
+      `volume_*`, `mute/unmute`, `status`, `key`); HDMI-CEC через `cec-client` (`cec_send`, `key`,
+      `power_on/power_off`, `cec_device`); ИК-пульты через `irsend` (`ir_send`, `ir_list`,
+      `remote`, `command`).
+    - `bluetooth` — `status`, `devices` (`query`, `limit`), `scan` (`timeout`), `info` (`device`),
+      `pair` (`connect=true`), `connect`, `disconnect`, `trust`/`untrust`, `remove`,
+      `power_on`/`power_off`, `send` (`device`/`file` — OBEX через `bluetooth-sendto`/`obexftp`/
+      `obexctl`), `receive` (`path` — приём файлов через `obexd`/`obexctl`), псевдонимы
+      `save_alias`/`remove_alias`/`aliases` (имя ↔ MAC, чтобы говорить «наушники»). Принятые файлы
+      по умолчанию сохраняются в `~/ornit-workspace/bluetooth/`.
+    - `transfer` — передача файлов на телефон/ТВ/другой ПК и обратно: `backends` (какие способы
+      доступны: `kdeconnect-cli`, `adb`, `smbclient`, `scp` и список устройств), `targets`,
+      `save`/`remove` (`name`, `type=kdeconnect|adb|smb|scp`, `device_id`/`serial`, `host`, `share`,
+      `user`/`username`, `password`, `domain`, `key`, `port`, `remote_dir`), `send` (`target`,
+      `files` — файл/папка/список; KDE Connect только файлы, SMB только файлы, ADB/SCP — файлы и
+      папки), `receive` (`target`, `remote`/`remote_path`, `dest`/`to`; KDE Connect не скачивает по
+      команде — для него приём через «Поделиться» на телефоне, в `~/Downloads`). SMB-пароль
+      передаётся `smbclient` через временный auth-файл 600 и удаляется после команды; SCP — через
+      временный `SSH_ASKPASS`. Скачанные файлы по умолчанию сохраняются в `~/ornit-workspace/transfers/`
+      (или в указанный `dest`/`path`).
   - **Чем занят пользователь**: `get_user_activity` — активное приложение и заголовок окна, плюс
     список открытых окон. На COSMIC (Wayland) используется протокол `zcosmic_toplevel_info_v1`
     через маленький помощник `helpers/active_window.c`, который собирается автоматически при первом
@@ -357,6 +409,10 @@ flutter build linux --release
 - `system_tools.py` — системные инструменты 17–23: питание, громкость/яркость/медиаплеер,
   приложения и окна, запись экрана/звука/диктофон, мониторинг ПК и процессов, пакеты/обновления
   (apt/flatpak), печать и сканирование. Схемы и подписи действий подключаются в `assistant_tools.py`.
+- `device_tools.py` — инструменты сети и устройств 24–30: сканирование локальной сети, управление
+  роутером (Keenetic/OpenWrt), SSH/Telnet, умный дом (Home Assistant/MQTT/Zigbee2MQTT), ТВ и
+  колонки (DLNA/Chromecast/IR/CEC), Bluetooth и передача файлов (KDE Connect/ADB/SMB/SCP).
+  Схемы и подписи действий подключаются в `assistant_tools.py`.
 - `helpers/` — исходники и протокол Wayland-помощника `active_window` для COSMIC.
 - `rctrl-toggle.sh` — команда для глобального ярлыка правого Ctrl в COSMIC.
 - `hooks/transcription` — хук Handy.
@@ -387,6 +443,21 @@ flutter build linux --release
     привилегированные операции (нужен беспарольный `sudo` или агент polkit в сеансе);
   - `lp`/`lpr`/`lpstat`/`cancel` (CUPS) — печать и очередь заданий; `scanimage` (SANE) — сканирование;
   - `gcc` + `libwayland-client` — помощник чтения окон COSMIC Wayland (`helpers/active_window.c`).
+- для сети и устройств (24–30):
+  - сеть: `ip`/`nmcli`, `arp`/`ip neigh`, `ping`, `avahi-browse`/`avahi-resolve` (mDNS);
+    опционально `nmap` и `arp-scan` (если нет — встроенные ARP/ping/mDNS/TCP-проверки);
+  - роутеры: ничего дополнительно не нужно для Keenetic (HTTP RCI) и OpenWrt (ubus JSON-RPC);
+    для OpenWrt через SSH — `ssh` (OpenSSH) и `uci`/`wifi` на самом роутере;
+  - SSH/Telnet: `ssh` (OpenSSH); встроенный Telnet-клиент;
+  - умный дом: HTTP(S) до Home Assistant (`requests` или встроенный `urllib`), встроенный
+    MQTT-клиент (TCP/TLS); Zigbee2MQTT работает поверх MQTT;
+  - ТВ и колонки: `avahi-browse`/`avahi-resolve` и SSDP для обнаружения; для DLNA/Chromecast
+    дополнительные утилиты не нужны; ИК — `irsend` (LIRC); HDMI-CEC — `cec-client`
+    (`cec-utils`);
+  - Bluetooth: `bluetoothctl` (BlueZ); передача файлов OBEX — `bluetooth-sendto`/`obexftp`/
+    `obexctl`, приём — `obexd`/`obexctl`;
+  - передача файлов: `kdeconnect-cli` (KDE Connect), `adb` (Android platform-tools),
+    `smbclient` (Samba), `scp` (OpenSSH).
 
 ### API бэкенда (localhost)
 
@@ -497,6 +568,7 @@ flutter build linux --release
 | `VOICE_ASSISTANT_CHATS` | `~/.config/voice-assistant/chats.json` | файл истории чатов |
 | `VOICE_ASSISTANT_ORGANIZER` | `~/.config/voice-assistant/organizer.json` | файл планировщика и личных дел (будильники, таймеры, напоминания, календарь, задачи, заметки, покупки, привычки, цели) |
 | `VOICE_ASSISTANT_NOTIFY` | `1` | `0` — не показывать системные уведомления рабочего стола (звук, озвучка и событие `notification` остаются) |
+| `VOICE_ASSISTANT_DEVICES` | `~/.config/voice-assistant/devices.json` | файл настроек устройств (роутер, SSH/Telnet-хосты, умный дом, ТВ, цели передачи, псевдонимы Bluetooth; права 600, секреты не выводятся) |
 
 ### Контекст в RAM, модель целиком в GPU (для небольшой VRAM)
 
