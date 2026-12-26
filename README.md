@@ -210,6 +210,42 @@ flutter build linux --release
       серия, выполнение за неделю и ежедневное напоминание (`remind_time`).
     - `goals` — трекер целей: `add/list/update/progress/complete/reopen/delete`, прогресс 0–100% или
       счётчик `target_value`/`current_value` с единицей измерения и дедлайном.
+  - **Управление компьютером и медиа** (`system_tools.py`, всё выполняется сразу, без подтверждений):
+    - `power` — питание: `poweroff`, `reboot`, `suspend`, `hibernate`, `lock`, `logout`,
+      `cancel_shutdown`, `status`; задержка выключения/перезагрузки — `delay_minutes` (через
+      `shutdown +N`). Используются `systemctl`/`logind`, запасной путь — `shutdown`/`loginctl`.
+    - `media` — громкость (`volume_get/up/down/set`, `mute/unmute/mute_toggle`, `target=sink|source`,
+      `step`, `value` 0–100; `wpctl` → `pactl` → `amixer`), яркость (`brightness_get/up/down/set`;
+      `brightnessctl` → `light` → `xbacklight` → sysfs `/sys/class/backlight`) и медиаплеер через
+      MPRIS (`player_status`, `players`, `play/pause/play_pause/next/previous/stop`, `playerctl`).
+    - `apps` — приложения и окна: `list_apps` (поиск по `.desktop` из XDG и flatpak, `query`,
+      `limit`), `launch` (по имени/`id`; `gtk-launch` → `gio` → прямой запуск), `kill_app`
+      (по имени/`pid`, с защитой системных процессов и самого ассистента),
+      `windows_list`/`window_next`/`window_activate`/`window_minimize`/`window_maximize`/
+      `window_restore`/`window_close` (через `wmctrl`/`xdotool`; на COSMIC Wayland окна читаются
+      помощником `active_window`, а действия с окнами ограничены).
+    - `recording` — запись экрана (`start_screen`), звука системы/микрофона (`start_audio`,
+      `source=system|mic|both`), диктофон (`start_voice`) и остановка/отмена (`stop` по `id`/`kind`/
+      `all`, `cancel`, `status`). Форматы: WAV/MP3/OGG/M4A/FLAC и MP4/WebM; запись идёт через
+      `ffmpeg` (x11grab, PulseAudio/PipeWire) в фоне, ограничивается `duration` (до 2 часов),
+      файлы сохраняются в `~/ornit-workspace/recordings/`, состояние активных записей — в
+      `~/.cache/voice-assistant/recordings.json`.
+    - `system` — мониторинг ПК: `status` (CPU/ядра, RAM/swap, диски, батарея, температуры,
+      uptime), `processes` (`query`, `sort`, `limit`), `kill_process` (по `pid`/`query`, `force`
+      для SIGKILL, системные процессы защищены). Используется `psutil`, запасной путь — `/proc`.
+    - `packages` — пакеты и обновления (`manager=auto|apt|flatpak`, `scope=user|system|all`):
+      `search`, `list`, `install`, `remove` (`purge`, `delete_data`), `refresh`, `upgrade`
+      (синоним `update`), `check_updates`, `clean` (`autoremove`). Для flatpak по умолчанию
+      используется user-scope (если подключены пользовательские remotes), установка по
+      человеческому имени ищет id через `flatpak search`. Привилегированные операции
+      (`apt-get`, системный flatpak) выполняются через root / `sudo -n` / `pkexec` (только при
+      наличии агента polkit в сеансе); без прав инструмент возвращает понятную ошибку.
+    - `printer` — печать и сканирование: `printers` (принтеры, состояние, устройство, принтер по
+      умолчанию), `print` (`file` из рабочей папки или любой путь, `printer`, `copies`, `sides`,
+      `media`, `number_up`, `title`; `lp`/`lpr`), `jobs`, `cancel` (`job`, `printer` или все),
+      `scanners` (`scanimage -L`), `scan` (`format=png|jpeg|tiff|pdf|pnm`, `resolution`, `mode`,
+      `source`, `pages` для многостраничного сканирования). Сканы сохраняются в
+      `~/ornit-workspace/scans/`.
   - **Чем занят пользователь**: `get_user_activity` — активное приложение и заголовок окна, плюс
     список открытых окон. На COSMIC (Wayland) используется протокол `zcosmic_toplevel_info_v1`
     через маленький помощник `helpers/active_window.c`, который собирается автоматически при первом
@@ -318,6 +354,9 @@ flutter build linux --release
   (события, свободные слоты, напоминания о встречах, внешние календари), `tools_personal.py`
   (задачи, заметки, покупки, привычки, цели), `ics.py` (разбор/экспорт ICS, RRULE, CalDAV REPORT,
   Google/ICS-ссылки), `util.py` (даты, время, длительности, повторы).
+- `system_tools.py` — системные инструменты 17–23: питание, громкость/яркость/медиаплеер,
+  приложения и окна, запись экрана/звука/диктофон, мониторинг ПК и процессов, пакеты/обновления
+  (apt/flatpak), печать и сканирование. Схемы и подписи действий подключаются в `assistant_tools.py`.
 - `helpers/` — исходники и протокол Wayland-помощника `active_window` для COSMIC.
 - `rctrl-toggle.sh` — команда для глобального ярлыка правого Ctrl в COSMIC.
 - `hooks/transcription` — хук Handy.
@@ -337,6 +376,17 @@ flutter build linux --release
 - `7zip` (`7z`) — архивы .7z и .rar (локально: `~/.local/opt/7zip/7z` + обёртка `~/.local/bin/7z`);
 - `wl-clipboard` (`wl-copy`, `wl-paste`) — буфер обмена и история в Wayland (локально:
   `~/.local/bin/wl-copy`, `~/.local/bin/wl-paste`); для X11 — `xclip`/`xsel` или Tk.
+- для управления компьютером и медиа (17–23):
+  - `systemctl`, `loginctl`, `shutdown` — питание, блокировка и завершение сеанса;
+  - `wpctl` (PipeWire) или `pactl`/`amixer` — громкость и микрофон; `brightnessctl`/`light`/
+    `xbacklight` или `/sys/class/backlight` — яркость; `playerctl` — медиаплееры (MPRIS);
+  - `wmctrl`/`xdotool` — действия с окнами в X11/XWayland (на COSMIC Wayland — только чтение);
+  - `ffmpeg` — запись экрана (`x11grab`), звука (PulseAudio/PipeWire) и диктофон;
+  - `psutil` (или `/proc`) — мониторинг CPU/RAM/дисков/батареи/температур и процессов;
+  - `apt-get`/`apt-cache`/`dpkg-query`/`apt` и `flatpak` — пакеты и обновления; `sudo`/`pkexec` —
+    привилегированные операции (нужен беспарольный `sudo` или агент polkit в сеансе);
+  - `lp`/`lpr`/`lpstat`/`cancel` (CUPS) — печать и очередь заданий; `scanimage` (SANE) — сканирование;
+  - `gcc` + `libwayland-client` — помощник чтения окон COSMIC Wayland (`helpers/active_window.c`).
 
 ### API бэкенда (localhost)
 
