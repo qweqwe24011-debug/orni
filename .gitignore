@@ -5,3 +5,4 @@ __pycache__/
 *.pcm
 *.tmp
 .env
+/rust_app/target/

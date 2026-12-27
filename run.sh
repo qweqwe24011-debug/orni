@@ -5,6 +5,11 @@
 cd "$(dirname "$0")" || exit 1
 PROJECT_DIR="$PWD"
 
+if [ "${1:-}" = "--rust" ]; then
+    shift
+    exec cargo run --release --locked --manifest-path "$PROJECT_DIR/rust_app/Cargo.toml" -- "$@"
+fi
+
 export OLLAMA_MODEL="${OLLAMA_MODEL:-ministral-3:8b}"
 export VOICE_ASSISTANT_THINK="${VOICE_ASSISTANT_THINK:-1}"
 export VOICE_ASSISTANT_NUM_CTX="${VOICE_ASSISTANT_NUM_CTX:-32768}"
