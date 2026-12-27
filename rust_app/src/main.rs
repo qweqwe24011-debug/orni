@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod desktop;
 mod model;
 mod storage;
 

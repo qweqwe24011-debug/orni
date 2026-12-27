@@ -3,7 +3,10 @@ use eframe::egui::{
     ScrollArea, Sides, TextEdit, Ui, vec2,
 };
 
-use crate::storage::{Chat, Role, Stats};
+use crate::{
+    desktop::ActionReport,
+    storage::{Chat, Role, Stats},
+};
 
 use super::{
     App,
@@ -316,7 +319,9 @@ impl App {
     }
 
     fn status_row(&self, ui: &mut Ui) {
-        let status = if self.generating {
+        let status = if let Some(action) = self.action_in_progress {
+            action
+        } else if self.generating {
             "Генерация ответа"
         } else if self.stop_recording.is_some() {
             "Идёт запись"
@@ -375,6 +380,7 @@ impl App {
                                         ui,
                                         &message.content,
                                         message.stats.as_ref(),
+                                        &message.actions,
                                         false,
                                     ),
                                 });
@@ -388,7 +394,13 @@ impl App {
                                 });
                             }
                             if self.generating || !self.answer.is_empty() {
-                                assistant_message(ui, &self.answer, None, self.generating);
+                                assistant_message(
+                                    ui,
+                                    &self.answer,
+                                    None,
+                                    &self.actions,
+                                    self.generating,
+                                );
                             }
                             ui.add_space(10.0);
                         });
@@ -449,7 +461,13 @@ fn user_message(ui: &mut Ui, text: &str) {
     });
 }
 
-fn assistant_message(ui: &mut Ui, text: &str, stats: Option<&Stats>, streaming: bool) {
+fn assistant_message(
+    ui: &mut Ui,
+    text: &str,
+    stats: Option<&Stats>,
+    actions: &[ActionReport],
+    streaming: bool,
+) {
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 30.0),
         Layout::left_to_right(Align::Min),
@@ -476,12 +494,37 @@ fn assistant_message(ui: &mut Ui, text: &str, stats: Option<&Stats>, streaming: 
                         }
                     },
                 );
+                for action in actions {
+                    card(SURFACE, 8, 8).show(ui, |ui| {
+                        let caption = if action.ok {
+                            "ПК · "
+                        } else {
+                            "ПК · Ошибка · "
+                        };
+                        ui.label(emphasis(format!("{caption}{}", action.title), 11.5));
+                        ui.add(Label::new(regular(&action.detail, 12.0, MUTED)).wrap());
+                        if !action.files.is_empty() {
+                            egui::CollapsingHeader::new(regular("Пути к файлам", 12.0, TEXT)).show(
+                                ui,
+                                |ui| {
+                                    for path in &action.files {
+                                        ui.add(
+                                            Label::new(regular(path, 12.0, TEXT))
+                                                .wrap()
+                                                .selectable(true),
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    });
+                }
                 if text.is_empty() && streaming {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(13.0).color(MUTED));
                         ui.label(regular("Готовлю ответ…", 13.0, MUTED));
                     });
-                } else {
+                } else if !text.is_empty() {
                     body(ui, text, TEXT);
                 }
                 if let Some(stats) = stats

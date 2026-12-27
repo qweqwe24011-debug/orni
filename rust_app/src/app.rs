@@ -5,6 +5,7 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
 use crate::{
     audio::{self, Devices},
+    desktop::ActionReport,
     model::{self, Client, Delta, Summary},
     storage::{Chat, MAX_CONTEXT, MIN_CONTEXT, Role, Settings, Store},
 };
@@ -49,6 +50,8 @@ pub struct App {
     composer: String,
     answer: String,
     thoughts: String,
+    actions: Vec<ActionReport>,
+    action_in_progress: Option<&'static str>,
     show_thoughts: bool,
     notice: String,
     generation: Option<oneshot::Sender<()>>,
@@ -94,6 +97,8 @@ impl App {
             composer: String::new(),
             answer: String::new(),
             thoughts: String::new(),
+            actions: Vec::new(),
+            action_in_progress: None,
             show_thoughts: false,
             notice: String::new(),
             generation: None,
@@ -186,7 +191,7 @@ impl App {
         self.thoughts.clear();
         self.answer.clear();
         let mut chat = self.chat.clone();
-        chat.push(Role::User, text, None);
+        chat.push(Role::User, text, None, Vec::new());
         if let Err(error) = self.store.save_chat(&chat) {
             self.notice(error);
             return;
@@ -214,6 +219,15 @@ impl App {
         self.generation = None;
         self.generating = false;
         let text = std::mem::take(&mut self.answer);
+        let mut actions = std::mem::take(&mut self.actions);
+        if let Some(title) = self.action_in_progress.take() {
+            actions.push(ActionReport {
+                title: title.into(),
+                detail: "Запрос остановлен, результат действия неизвестен".into(),
+                ok: false,
+                files: Vec::new(),
+            });
+        }
         let speak = matches!(&result, Ok(Some(_))) && self.store.settings.tts_enabled;
         let stats = match result {
             Ok(Some(summary)) => {
@@ -226,12 +240,13 @@ impl App {
                 None
             }
         };
-        if !text.trim().is_empty() {
-            self.chat.push(Role::Assistant, text.clone(), stats);
+        if !text.trim().is_empty() || !actions.is_empty() {
+            self.chat
+                .push(Role::Assistant, text.clone(), stats, actions);
             if let Err(error) = self.store.save_chat(&self.chat) {
                 self.notice(error);
             }
-            if speak {
+            if speak && !text.trim().is_empty() {
                 let settings = self.store.settings.clone();
                 let events = self.events.clone();
                 self.speaker = Some(self.runtime.spawn(async move {
@@ -300,6 +315,12 @@ impl App {
             match event {
                 Event::Delta(Delta::Answer(chunk)) => self.answer.push_str(&chunk),
                 Event::Delta(Delta::Thought(chunk)) => self.thoughts.push_str(&chunk),
+                Event::Delta(Delta::ClearAnswer) => self.answer.clear(),
+                Event::Delta(Delta::ActionStarted(title)) => self.action_in_progress = Some(title),
+                Event::Delta(Delta::ActionDone(report)) => {
+                    self.action_in_progress = None;
+                    self.actions.push(report);
+                }
                 Event::Answer(result) => self.finish(result),
                 Event::Recorded(result) => {
                     self.recording = false;

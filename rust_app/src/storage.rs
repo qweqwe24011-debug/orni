@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+use crate::desktop::ActionReport;
+
 pub const MIN_CONTEXT: u32 = 1024;
 pub const MAX_CONTEXT: u32 = 4_000_000;
 const MAX_CHATS: usize = 200;
@@ -97,6 +99,8 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<Stats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ActionReport>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -132,7 +136,13 @@ impl Default for Chat {
 }
 
 impl Chat {
-    pub fn push(&mut self, role: Role, content: String, stats: Option<Stats>) {
+    pub fn push(
+        &mut self,
+        role: Role,
+        content: String,
+        stats: Option<Stats>,
+        actions: Vec<ActionReport>,
+    ) {
         if self.title.is_empty() && role == Role::User {
             let title = content.split_whitespace().collect::<Vec<_>>().join(" ");
             self.title = title.chars().take(44).collect();
@@ -144,6 +154,7 @@ impl Chat {
             role,
             content,
             stats,
+            actions,
         });
         self.updated_at = now();
     }
