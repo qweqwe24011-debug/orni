@@ -38,6 +38,7 @@ import organizer as _organizer
 import system_tools as _system_tools
 import device_tools as _device_tools
 import comm_tools as _comm_tools
+import extra_tools as _extra_tools
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 HELPERS_DIR = os.path.join(PROJECT_DIR, "helpers")
@@ -437,8 +438,20 @@ def system_context(extra_roots=None, web_enabled: bool = False) -> str:
         "alarm, timer, stopwatch, reminder, calendar, todo, notes, shopping, "
         "habits, goals, power, media, apps, recording, system, packages, printer, "
         "network, router, ssh, smarthome, tv, bluetooth, transfer, "
-        "mail, messenger, phone, browser, web, info"
+        "mail, messenger, phone, browser, web, info, "
+        "memory, voice, transcribe, translate, git, dev, http, automation, backup, vault"
     )
+    try:
+        import extra_tools.memory_tool as _memory_tool
+        mem_ctx = _memory_tool.memory_context()
+    except Exception:
+        mem_ctx = ""
+    mem_lines = ""
+    if mem_ctx:
+        mem_lines = (
+            "\nСохранённые факты о пользователе (долгосрочная память, используй их естественно):\n"
+            + mem_ctx + "\n"
+        )
     if web_enabled:
         tools_line += ", web_search, web_fetch"
         web_rule = (
@@ -562,7 +575,24 @@ def system_context(extra_roots=None, web_enabled: bool = False) -> str:
         "хранит их только в локальном ~/.config/voice-assistant/comm.json (права 600) и не "
         "выводит в ответах; никогда не пересказывай пароли и токены. Для свежих данных "
         "(погода, новости, курсы, поиск) сразу вызывай нужный инструмент, а не отвечай по "
-        "памяти. Если сервис не настроен или сеть недоступна — честно сообщи ошибку."
+        "памяти. Если сервис не настроен или сеть недоступна — честно сообщи ошибку.\n"
+        "12. Дополнительные возможности: memory (долгосрочная память: факты о пользователе, "
+        "предпочтения, поиск по памяти, истории чатов и рабочим файлам — запоминай важное о "
+        "пользователе через action=add/prefer, когда он просит запомнить, и ищи через "
+        "action=search), voice (голос TTS: выбор голоса Piper, скорость, громкость, озвучка "
+        "уведомлений; action=set/voices/speak), transcribe (транскрибация аудио и встреч, "
+        "разделение говорящих по паузам, протокол встречи), translate (перевод текста, "
+        "документов и голоса), git (Git/GitHub/GitLab: коммиты, ветки, PR, обзоры, issues), "
+        "dev (сборка, тесты, линтеры, SQL и базы данных), http (HTTP-запросы, вебхуки, API и "
+        "JSON), automation (правила «когда X — сделай Y», макросы, cron, systemd-таймеры, "
+        "автозапуск), backup (бэкапы, снапшоты, синхронизация папок, восстановление) и vault "
+        "(сейф паролей и 2FA). Пароли, токены, API-ключи и мастер-пароль сейфа храни только в "
+        "локальном ~/.config/voice-assistant/extra.json (права 600) или в зашифрованном "
+        "vault.enc и никогда не пересказывай их в ответе. Сейф: пароли не возвращаются — "
+        "инструмент маскирует их и копирует в буфер обмена (get/copy/generate), TOTP-код "
+        "выдаётся без раскрытия секрета. Внешние утилиты (git, gh/glab, rsync, ffmpeg, handy, "
+        "piper, systemctl, crontab) могут отсутствовать — при ошибке честно сообщи её."
+        + mem_lines
     )
 
 
@@ -3075,6 +3105,11 @@ for _comm_tool_name in _comm_tools.TOOL_NAMES:
         lambda args, _ctx=None, _name=_comm_tool_name: _comm_tools.execute_tool(_name, args)
     )
 
+for _extra_tool_name in _extra_tools.TOOL_NAMES:
+    _EXECUTORS[_extra_tool_name] = (
+        lambda args, _ctx=None, _name=_extra_tool_name: _extra_tools.execute_tool(_name, args)
+    )
+
 
 def action_label(name: str, args: dict) -> str:
     """Короткое описание действия для строки статуса в интерфейсе."""
@@ -3276,6 +3311,8 @@ def action_label(name: str, args: dict) -> str:
         return _device_tools.action_label(name, args)
     if name in _comm_tools.TOOL_NAMES:
         return _comm_tools.action_label(name, args)
+    if name in _extra_tools.TOOL_NAMES:
+        return _extra_tools.action_label(name, args)
     return f"инструмент {name}"
 
 
@@ -3816,7 +3853,7 @@ def _schemas() -> list[dict]:
             },
             ["action"],
         ),
-    ] + _system_tools.get_schemas() + _device_tools.get_schemas() + _comm_tools.get_schemas()
+    ] + _system_tools.get_schemas() + _device_tools.get_schemas() + _comm_tools.get_schemas() + _extra_tools.get_schemas()
 
 
 TOOL_SCHEMAS = _schemas()

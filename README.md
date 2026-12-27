@@ -14,7 +14,10 @@ GigaAM v3 и Piper на CPU. Опционально — **веб-поиск** ч
 текст (OCR)** с фото и сканов, **читать и создавать документы** (PDF, DOCX, XLSX, PPTX, CSV, ODT),
 **работать с архивами** (zip, tar, 7z) и **системным буфером обмена** (чтение, запись, история) —
 всё выполняется сразу, без подтверждений, а также **узнавать время компьютера** и **видеть, что
-делает пользователь** (активное окно и открытые приложения).
+делает пользователь** (активное окно и открытые приложения). Дополнительно ассистент ведёт
+**долгосрочную память**, настраивает **голос TTS**, **транскрибирует встречи и переводит
+текст/документы/аудио**, работает с **Git/GitHub/GitLab**, **сборкой/тестами/SQL**, **HTTP/вебхуками/JSON**,
+**правилами и макросами** (cron/systemd/автозапуск), **бэкапами/синхронизацией** и **сейфом паролей/2FA**.
 
 ## Запуск
 
@@ -347,6 +350,91 @@ flutter build linux --release
       при сохранённом `tomtom_key`, иначе оценка задержки по маршруту OSRM), `stops`
       (`location`/координаты, `radius` — остановки транспорта рядом через OpenStreetMap Overpass),
       `status`, `save` (`default_city`, `feeds`, `tomtom_key`), `remove`.
+  - **Память, голос, транскрибация, перевод, разработка, автоматизация, бэкапы и сейф** (`extra_tools/`,
+    всё выполняется сразу, без подтверждений; настройки хранятся локально в
+    `~/.config/voice-assistant/extra.json` с правами 600 — путь меняется переменной
+    `VOICE_ASSISTANT_EXTRA`, — а сейф — в зашифрованном `~/.config/voice-assistant/vault.enc`;
+    пароли, токены и ключи никогда не возвращаются в ответах):
+    - `memory` — долгосрочная память: `add`/`prefer` (запомнить факт или предпочтение: `text`,
+      `category`, `tags`), `preferences`, `list`/`get`/`update`/`delete`/`clear` (очистка только с
+      `confirm=true`), `stats` и `search` (`query`, `scope=all|memory|chats|files`, `path`, `limit`).
+      Факты хранятся в `~/.config/voice-assistant/memory.json` (права 600, путь —
+      `VOICE_ASSISTANT_MEMORY`) и автоматически подмешиваются в системный промпт; поиск идёт по
+      смыслу/словам в памяти, истории чатов (`chats.json`) и текстовым файлам рабочей папки.
+    - `voice` — голос TTS (Piper): `status`, `voices` (доступные `.onnx`-голоса), `set` (выбор голоса
+      `voice`/`voice_id`, скорость `speed` или `length_scale` 0.3–3.3, громкость `volume` 0–1,
+      `enabled` — озвучка ответов, `notify_voice`/`notify_sound` — голосовые и звуковые уведомления),
+      `reset`, `speak`/`say` (`text`, `play`, `save_to`, `output_device`), `preview`. Настройки
+      сохраняются в `settings.json` (`tts_model`/`tts_voice`, `tts_length_scale`, `tts_volume`,
+      `tts_enabled`, `tts_notify_voice`, `tts_notify_sound`, `output_device`) и сразу
+      подхватываются приложением: `backend.py` перезапускает конвейер Piper/paplay при смене голоса,
+      скорости, громкости или частоты дискретизации. Флаги уведомлений применяются ко всем
+      уведомлениям, кроме будильника, таймера и Помодоро.
+    - `transcribe` — транскрибация аудио и встреч через Handy CLI (GigaAM) и `ffmpeg`: `status`,
+      `transcribe` (`path`, `max_chars`, `save_to`), `meeting` (`path`, `title`, `speakers`,
+      `diarize`, `min_gap`, `protocol=true`, `participants`, `date`, `save`, `output_dir`) и
+      `protocol` (`text` или `path`). Разделение говорящих приблизительное — по паузам; протокол
+      встречи (итоги, решения, задачи) составляет локальная LLM, при недоступности — экстрактивный
+      fallback. Протоколы сохраняются в `~/ornit-workspace/meetings/`.
+    - `translate` — перевод текста, документов и голоса: `status`, `languages`, `detect`, `text`
+      (`text`, `to`, `from`, `engine=auto|llm|argos|mymemory`), `document` (`path`, `to`, `from`,
+      `output_path`) и `audio` (`path`, `to`, `output_audio`, `play`). Основной движок — локальная
+      LLM, запасные — Argos Translate и MyMemory; документы читаются/создаются через инструмент
+      `document`, аудио проходит цепочку «транскрибация → перевод → озвучка».
+    - `git` — Git, GitHub и GitLab: локальные операции `status`, `diff`, `log`, `branches`,
+      `branch_create`, `checkout`, `branch_delete`, `commit`, `pull`, `push`, `fetch`, `remotes`,
+      `show`, `stash`, `tag`, `blame`, `merge`, `clone` и работа с хостингами: `save`/`remove`
+      (токен GitHub/GitLab хранится в `extra.json` 600 и не выводится; `base_url` — для
+      self-hosted GitLab, `repo` — `owner/name`), `pr_list`, `pr_view`, `pr_create`, `pr_review`
+      (`event=approve|comment|request_changes`), `pr_merge`, `issue_list`, `issue_create`,
+      `issue_view`. Используются `gh`/`glab` CLI, а при их отсутствии — REST API с сохранённым
+      токеном (GitHub Bearer / GitLab `PRIVATE-TOKEN`).
+    - `dev` — сборка, тесты, линтеры и базы данных: `detect` (определяет проект по `Makefile`,
+      `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `pubspec.yaml`, `pom.xml`,
+      `CMakeLists.txt` и др. и подсказывает команды), `build`/`test`/`lint`/`format`/`run`
+      (`command`, `extra_args`, `cwd`, `timeout`), `save_db`/`remove_db`/`list_dbs` (SQLite —
+      встроенный `sqlite3`; PostgreSQL/MySQL — через `psycopg2`/`pymysql` или `psql`/`mysql`;
+      пароль БД хранится в `extra.json` 600 и не выводится), `db_tables`, `db_schema`, `sql`
+      (`query`, `params`, `connection` или `engine`/`path`, `limit`, `timeout`).
+    - `http` — HTTP-запросы, вебхуки, API-пресеты и JSON: `request`/`get`/`post`/`put`/`patch`/
+      `delete`/`head`/`options` (`url`, `params`, `headers`, `json`/`form`/`body`, `bearer`,
+      `username`+`password`, `api`, `timeout`, `follow_redirects`, `insecure`, `max_chars`,
+      `save_to`), `api_save`/`api_list`/`api_remove` (токен пресета — в `extra.json` 600, не
+      выводится), `webhook` (POST с подписью HMAC-SHA256 в `X-Ornit-Signature` и событием
+      `X-Ornit-Event`), `webhook_start`/`webhook_events`/`webhook_stop`/`webhook_status` (локальный
+      приём только на `127.0.0.1`, порт по умолчанию 8790, проверка токена/HMAC, лента событий) и
+      `json_get`/`json_set` (пути вида `a.b[0]`), `json_validate`, `json_format`, `json_merge`.
+    - `automation` — правила «когда X — сделай Y», макросы и планировщик: `add`/`update`/`rules`/
+      `get`/`enable`/`disable`/`delete`/`run`/`history`, `emit_event`; триггеры `cron`, `interval`,
+      `daily`, `once`, `event`, `file` (изменение/появление/исчезновение) и `manual`; действия
+      `command`, `tool` (вызов любого инструмента ассистента), `notify`, `speak`, `http`, `macro`,
+      `backup`; макросы `macro_add`/`macro_list`/`macro_get`/`macro_delete`/`run_macro` с
+      подстановкой `{{параметр}}`. Фоновый планировщик запускается в `backend.py` (интервал
+      `VOICE_ASSISTANT_AUTOMATION_TICK`, по умолчанию 5 с; отключается
+      `VOICE_ASSISTANT_AUTOMATION_SCHEDULER=0`) и умеет вызывать уведомления приложения.
+      Внешние расписания: `timer_install`/`timer_remove`/`timer_status` (user-таймеры systemd),
+      `cron_install`/`cron_remove`/`cron_status` (`crontab`), `autostart_add`/`autostart_remove`/
+      `autostart_list` (`~/.config/autostart/*.desktop`). Для cron/systemd доступен CLI:
+      `python3 -m extra_tools.automation_tool --run-rule ID | --run-macro NAME | --tick`.
+    - `backup` — бэкапы и синхронизация папок: `save_job`/`list_jobs`/`get_job`/`remove_job`
+      (`source`, `destination` — локальный путь или `user@host:/path` для rsync, `mode=backup|sync`,
+      `format=tar.gz|folder`, `exclude`, `keep` — ротация, `delete`/`mirror`, `direction=push|pull|
+      two_way`), `run`/`backup` (снапшот с манифестом и контрольными суммами SHA-256, права 600),
+      `sync` (rsync, при отсутствии — встроенное копирование; `two_way` требует `unison`),
+      `list_snapshots`, `restore` (`target`, `overwrite`, `dry_run`), `verify`, `prune`,
+      `delete_snapshot`. Восстановление защищено от path traversal (`../` и абсолютные пути в
+      архиве отклоняются), назначение не может находиться внутри источника.
+    - `vault` — менеджер паролей и 2FA (AES-256-GCM + PBKDF2-SHA256): `init` (мастер-пароль от 8
+      символов, нигде не сохраняется), `unlock`, `lock`, `change_password`, `add`/`save`/`update`
+      (`username`, `password` или `generate=true` + `length`/`symbols`/`digits`/`upper`/`lower`,
+      `url`, `notes`, `tags`, `folder`, `totp_secret` или `totp_uri`), `list`/`search`, `get`
+      (пароль замаскирован и копируется в буфер обмена; `copy=false` — без копирования), `copy`
+      (`field=password|username|url|notes|totp`), `otp` (текущий TOTP-код, `copy=true` — в буфер),
+      `delete`, `generate` (пароль только в буфер, не возвращается), `export`/`import` (только
+      зашифрованные копии), `audit` (слабые/повторяющиеся пароли без вывода паролей и хэшей).
+      Действует автоблокировка по простою (`VOICE_ASSISTANT_VAULT_TIMEOUT`, по умолчанию 300 с) и
+      задержка после серии неверных мастер-паролей; пароли и TOTP-секреты никогда не возвращаются
+      в ответах инструментов.
   - **Чем занят пользователь**: `get_user_activity` — активное приложение и заголовок окна, плюс
     список открытых окон. На COSMIC (Wayland) используется протокол `zcosmic_toplevel_info_v1`
     через маленький помощник `helpers/active_window.c`, который собирается автоматически при первом
@@ -359,6 +447,10 @@ flutter build linux --release
   во время печати. Пока ассистент говорит, слушатель микрофона на паузе (wake word не срабатывает
   от колонок) и в подписи показывается «Говорю…». Озвучка замолкает при новом вопросе, нажатии
   круга/правого Ctrl, сбросе или `Esc`. Выбор запоминается в `~/.config/voice-assistant/settings.json`.
+  Голос, скорость, громкость и голосовые/звуковые уведомления меняются инструментом `voice`
+  (`voice set …`); изменения сохраняются в `settings.json` и применяются без перезапуска
+  приложения — при смене голоса/скорости/громкости конвейер Piper/paplay перезапускается, а
+  флаги уведомлений учитываются при их показе (кроме будильника, таймера и Помодоро).
 - **История чатов слева** — все диалоги сохраняются в `~/.config/voice-assistant/chats.json`:
   - клик по чату открывает его (вопросы, ответы и счётчик контекста восстанавливаются, модель
     помнит тот диалог);
@@ -470,6 +562,16 @@ flutter build linux --release
   stdin/stdout JSON), `web_page_tool.py` (поиск, парсинг страниц, YouTube-субтитры и конспект),
   `info_tool.py` (погода, RSS/новости, валюты, маршруты, пробки, остановки). Схемы и подписи
   действий подключаются в `assistant_tools.py`.
+- `extra_tools/` — инструменты 37–45: `_common.py` (локальный конфиг `extra.json` 600,
+  маскирование секретов, HTTP/LLM-помощники), `memory_tool.py` (долгосрочная память и поиск по
+  чатам/файлам), `voice_tool.py` (голоса Piper, скорость, громкость, уведомления), `transcribe_tool.py`
+  (транскрибация, разделение говорящих по паузам, протокол встречи), `translate_tool.py` (текст,
+  документы, аудио), `git_tool.py` (git CLI, GitHub/GitLab CLI и REST), `dev_tool.py` (сборка,
+  тесты, линтеры, SQLite/PostgreSQL/MySQL), `http_tool.py` (запросы, вебхуки, API-пресеты, JSON),
+  `automation_tool.py` (правила, макросы, планировщик, systemd/cron/autostart), `backup_tool.py`
+  (снапшоты tar.gz/folder, манифесты SHA-256, restore/verify/prune, rsync/builtin-синхронизация),
+  `vault_tool.py` (AES-256-GCM/PBKDF2-сейф, TOTP, буфер обмена). Схемы и подписи действий
+  подключаются в `assistant_tools.py`.
 - `helpers/` — исходники и протокол Wayland-помощника `active_window` для COSMIC.
 - `rctrl-toggle.sh` — команда для глобального ярлыка правого Ctrl в COSMIC.
 - `hooks/transcription` — хук Handy.
@@ -530,6 +632,27 @@ flutter build linux --release
   - YouTube: опционально `yt-dlp` (если нет — используются captionTracks страницы YouTube и
     `timedtext`); парсинг страниц и RSS/погода/валюты/маршруты/остановки дополнительных утилит не
     требуют; для пробок TomTom нужен ключ `tomtom_key` (сохраняется в `comm.json`).
+- для памяти, голоса, транскрибации, перевода, разработки, автоматизации, бэкапов и сейфа (37–45):
+  - `piper` + голоса `.onnx`/`.onnx.json` в `~/.local/share/piper-voices` (или
+    `VOICE_ASSISTANT_VOICES_DIR`), `paplay` (PipeWire/PulseAudio) — озвучка и голосовые
+    уведомления; `voice speak`/`preview` сохраняет WAV и при `play=true` проигрывает его;
+  - `handy` с моделью GigaAM v3 и `ffmpeg` — транскрибация аудио/видео и встреч; модель задаётся
+    `VOICE_ASSISTANT_STT_MODEL`, путь к Handy — `VOICE_ASSISTANT_HANDY`, путь к ffmpeg —
+    `VOICE_ASSISTANT_FFMPEG`;
+  - локальная Ollama или внешний API — перевод, протоколы встреч; дополнительно для перевода
+    можно установить `argos-translate` (CLI) или использовать MyMemory (сеть) как запасной вариант;
+  - `git` — локальные операции; опционально `gh`/`glab` для GitHub/GitLab (иначе REST API с
+    токеном из `extra.json`); для сборки/тестов/линтеров — инструменты выбранного стека
+    (`make`, `npm`, `pytest`, `cargo`, `go`, `flutter`, `mvn`, `gradle`, `cmake` и т.п.);
+  - SQLite — встроенный модуль Python; PostgreSQL/MySQL — модули `psycopg2`/`pymysql` или
+    CLI `psql`/`mysql`;
+  - `tar`/`gzip` (встроенный `tarfile`), `rsync` — синхронизация (если нет — встроенное
+    копирование), `unison` — только для `direction=two_way`; для запланированных правил —
+    `systemctl` (user-таймеры), `crontab`, каталог `~/.config/autostart`; `notify-send`/`gdbus`
+    для системных уведомлений (используются и планировщиком);
+  - Python-модуль `cryptography` (AES-256-GCM/PBKDF2) — сейф паролей; буфер обмена — через
+    `wl-copy`/`wl-paste` (или `xclip`/`xsel`/Tk), запись TOTP и генерация паролей дополнительных
+    утилит не требуют.
 
 ### API бэкенда (localhost)
 
@@ -636,13 +759,25 @@ flutter build linux --release
 | `VOICE_ASSISTANT_PIPER` | `~/.local/bin/piper` | бинарник Piper |
 | `VOICE_ASSISTANT_TTS_MODEL` | `~/.local/share/piper-voices/ru_RU-irina-medium.onnx` | голос Piper |
 | `VOICE_ASSISTANT_TTS_LENGTH_SCALE` | `1.0` | скорость речи (меньше — быстрее) |
-| `VOICE_ASSISTANT_SETTINGS` | `~/.config/voice-assistant/settings.json` | файл настроек (модель, `num_ctx`, `input_device`/`output_device`, переключатели озвучки и веб-поиска, параметры внешнего API) |
+| `VOICE_ASSISTANT_SETTINGS` | `~/.config/voice-assistant/settings.json` | файл настроек (модель, `num_ctx`, `input_device`/`output_device`, переключатели озвучки и веб-поиска, параметры внешнего API, голос TTS: `tts_model`/`tts_voice`, `tts_length_scale`, `tts_volume`, `tts_enabled`, `tts_notify_voice`, `tts_notify_sound`) |
 | `VOICE_ASSISTANT_CHATS` | `~/.config/voice-assistant/chats.json` | файл истории чатов |
 | `VOICE_ASSISTANT_ORGANIZER` | `~/.config/voice-assistant/organizer.json` | файл планировщика и личных дел (будильники, таймеры, напоминания, календарь, задачи, заметки, покупки, привычки, цели) |
 | `VOICE_ASSISTANT_NOTIFY` | `1` | `0` — не показывать системные уведомления рабочего стола (звук, озвучка и событие `notification` остаются) |
 | `VOICE_ASSISTANT_DEVICES` | `~/.config/voice-assistant/devices.json` | файл настроек устройств (роутер, SSH/Telnet-хосты, умный дом, ТВ, цели передачи, псевдонимы Bluetooth; права 600, секреты не выводятся) |
 | `VOICE_ASSISTANT_COMM` | `~/.config/voice-assistant/comm.json` | файл настроек коммуникаций (почтовые аккаунты, Telegram/Matrix/WhatsApp, телефон, город/ленты RSS/ключ TomTom; права 600, пароли и токены не выводятся) |
 | `VOICE_ASSISTANT_WHATSAPP_CLI` | — | путь к локальному CLI WhatsApp (`whatsapp-cli`/`wacli`), если он не в `PATH` |
+| `VOICE_ASSISTANT_EXTRA` | `~/.config/voice-assistant/extra.json` | локальный конфиг инструментов 37–45 (токены Git/API, подключения БД, правила, макросы, задания бэкапов; права 600, секреты не выводятся) |
+| `VOICE_ASSISTANT_MEMORY` | `~/.config/voice-assistant/memory.json` | файл долгосрочной памяти (факты и предпочтения; права 600) |
+| `VOICE_ASSISTANT_VAULT` | `~/.config/voice-assistant/vault.enc` | зашифрованный файл сейфа паролей и 2FA (AES-256-GCM/PBKDF2; права 600) |
+| `VOICE_ASSISTANT_VAULT_TIMEOUT` | `300` | автоблокировка сейфа после простоя, с (0 — отключить) |
+| `VOICE_ASSISTANT_VAULT_ITERATIONS` | `390000` | число итераций PBKDF2 для нового сейфа/смены мастер-пароля (10000–5000000) |
+| `VOICE_ASSISTANT_VOICES_DIR` | `~/.local/share/piper-voices` | дополнительные каталоги голосов Piper через `:` (первый имеет приоритет для поиска имён) |
+| `VOICE_ASSISTANT_HANDY` | `handy` из `PATH` или `~/.local/bin/handy` | бинарник Handy для транскрибации |
+| `VOICE_ASSISTANT_FFMPEG` | `ffmpeg` из `PATH` | бинарник ffmpeg для подготовки аудио/видео к транскрибации |
+| `VOICE_ASSISTANT_RSYNC` | `rsync` из `PATH` | бинарник rsync для синхронизации папок (если не найден — встроенное копирование) |
+| `VOICE_ASSISTANT_AUTOMATION_SCHEDULER` | `1` | `0` — не запускать фоновый планировщик правил (ручной `tick`/CLI и systemd/cron продолжают работать) |
+| `VOICE_ASSISTANT_AUTOMATION_TICK` | `5` | интервал проверки правил планировщиком, с (1–60) |
+| `VOICE_ASSISTANT_SYSTEMD_DIR`, `VOICE_ASSISTANT_AUTOSTART_DIR`, `VOICE_ASSISTANT_SYSTEMCTL`, `VOICE_ASSISTANT_CRONTAB` | стандартные пути/утилиты | переопределение каталогов и бинарников для systemd-таймеров, cron и автозапуска (удобно для тестов и нестандартных окружений) |
 
 ### Контекст в RAM, модель целиком в GPU (для небольшой VRAM)
 

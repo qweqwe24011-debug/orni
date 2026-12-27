@@ -290,15 +290,56 @@ TTS_LENGTH_SCALE = os.environ.get("VOICE_ASSISTANT_TTS_LENGTH_SCALE", "1.0")
 TTS_ENABLED_DEFAULT = os.environ.get("VOICE_ASSISTANT_TTS", "1").lower() in ("1", "true", "yes", "on")
 
 
-def _read_tts_sample_rate() -> int:
+def _read_voice_sample_rate(model_path: str) -> int:
     try:
-        with open(TTS_MODEL + ".json", encoding="utf-8") as f:
+        with open(str(model_path) + ".json", encoding="utf-8") as f:
             return int((json.load(f).get("audio") or {}).get("sample_rate") or 22050)
     except Exception:
         return 22050
 
 
+def _read_tts_sample_rate() -> int:
+    return _read_voice_sample_rate(TTS_MODEL)
+
+
 TTS_SAMPLE_RATE = _read_tts_sample_rate()
+
+
+def _load_tts_config() -> dict:
+    """Текущие настройки голоса (голос, скорость, громкость, уведомления)."""
+    try:
+        default_ls = float(TTS_LENGTH_SCALE or 1.0)
+    except Exception:
+        default_ls = 1.0
+    cfg = {
+        "model": TTS_MODEL,
+        "length_scale": default_ls,
+        "volume": 1.0,
+        "notify_voice": True,
+        "notify_sound": True,
+        "output_device": "",
+    }
+    try:
+        import extra_tools.voice_tool as _voice_tool
+        c = _voice_tool._config()
+        if isinstance(c, dict):
+            if c.get("model"):
+                cfg["model"] = str(c["model"])
+            if isinstance(c.get("length_scale"), (int, float)):
+                cfg["length_scale"] = float(c["length_scale"])
+            if isinstance(c.get("volume"), (int, float)):
+                cfg["volume"] = float(c["volume"])
+            if isinstance(c.get("notify_voice"), bool):
+                cfg["notify_voice"] = c["notify_voice"]
+            if isinstance(c.get("notify_sound"), bool):
+                cfg["notify_sound"] = c["notify_sound"]
+            if isinstance(c.get("output_device"), str):
+                cfg["output_device"] = c["output_device"]
+    except Exception:
+        pass
+    cfg["length_scale"] = max(0.3, min(3.0, float(cfg["length_scale"])))
+    cfg["volume"] = max(0.0, min(1.0, float(cfg["volume"])))
+    return cfg
 SETTINGS_FILE = os.environ.get(
     "VOICE_ASSISTANT_SETTINGS",
     os.path.expanduser("~/.config/voice-assistant/settings.json"),
@@ -1115,6 +1156,7 @@ class AnswerSpeaker:
         self._warned = False
         self._piper = None
         self._player = None
+        self._sig = None
         self._relay_thread: threading.Thread | None = None
         self._worker = threading.Thread(target=self._worker_loop, name="tts", daemon=True)
         self._worker.start()
@@ -1142,6 +1184,7 @@ class AnswerSpeaker:
         procs = (self._piper, self._player)
         self._piper = None
         self._player = None
+        self._sig = None
         self._relay_thread = None
         return procs
 
@@ -1276,6 +1319,12 @@ class AnswerSpeaker:
             self.controller.emit("notice", message)
 
     def _ensure_pipeline(self, gen: int) -> bool:
+        cfg = _load_tts_config()
+        model = cfg["model"]
+        length_scale = cfg["length_scale"]
+        volume = cfg["volume"]
+        sample_rate = _read_voice_sample_rate(model)
+        sig = (model, round(float(length_scale), 3), round(float(volume), 3), sample_rate)
         with self.lock:
             if gen != self._gen or self._closed:
                 return False
@@ -1283,6 +1332,7 @@ class AnswerSpeaker:
             if (
                 piper is not None and player is not None
                 and piper.poll() is None and player.poll() is None
+                and self._sig == sig
             ):
                 return True
             old = self._take_procs_locked()
@@ -1290,31 +1340,34 @@ class AnswerSpeaker:
             self._kill_procs(old)
         if not (
             os.path.isfile(PIPER_BIN) and os.access(PIPER_BIN, os.X_OK)
-            and os.path.isfile(TTS_MODEL)
+            and os.path.isfile(model)
         ):
             if not self._warned:
                 self._warned = True
+                voice_name = os.path.basename(model) or model
                 self.controller.emit(
                     "notice",
-                    "Озвучка недоступна: не найден Piper или голос Ирина. Запустите install.sh.",
+                    f"Озвучка недоступна: не найден Piper или голос {voice_name}. "
+                    "Выберите голос через инструмент voice или запустите install.sh.",
                 )
             return False
         try:
             piper = subprocess.Popen(
                 [
-                    PIPER_BIN, "-m", TTS_MODEL, "--output_raw",
-                    "--length-scale", str(TTS_LENGTH_SCALE),
+                    PIPER_BIN, "-m", model, "--output_raw",
+                    "--length-scale", str(length_scale),
+                    "--volume", str(volume),
                 ],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, bufsize=0, start_new_session=True,
             )
             play_cmd = ["paplay"]
-            out_dev = self.controller.current_output_device()
+            out_dev = self.controller.current_output_device() or cfg.get("output_device") or ""
             if out_dev:
                 play_cmd.append(f"--device={out_dev}")
             play_cmd += [
                 "--raw", "--format=s16le",
-                f"--rate={TTS_SAMPLE_RATE}", "--channels=1",
+                f"--rate={sample_rate}", "--channels=1",
             ]
             player = subprocess.Popen(
                 play_cmd,
@@ -1335,7 +1388,9 @@ class AnswerSpeaker:
                 stale = False
                 self._piper = piper
                 self._player = player
+                self._sig = sig
                 self._relay_thread = relay
+                self._warned = False
         if stale:
             self._kill_procs((piper, player))
             return False
@@ -1907,6 +1962,13 @@ class VoiceAssistantController:
             self.organizer.start()
         except Exception:
             self.organizer = None
+        try:
+            import extra_tools.automation_tool as _automation_mod
+            self._automation_mod = _automation_mod
+            _automation_mod.set_notify_callback(self._on_automation_notify)
+            _automation_mod.start_scheduler()
+        except Exception:
+            self._automation_mod = None
         if not (os.path.isfile(HANDY_BIN) and os.access(HANDY_BIN, os.X_OK)):
             self.emit("error", "Handy не найден. Запустите install.sh из папки проекта.")
 
@@ -2219,6 +2281,21 @@ class VoiceAssistantController:
         except Exception:
             pass
 
+    def _on_automation_notify(self, **kwargs):
+        """Уведомления из инструмента automation (правила и макросы)."""
+        try:
+            self.announce(
+                title=str(kwargs.get("title") or "Орнит"),
+                text=str(kwargs.get("text") or ""),
+                speak=str(kwargs.get("speak") or ""),
+                kind=str(kwargs.get("kind") or "notification"),
+                sound=bool(kwargs.get("sound", True)),
+                voice=bool(kwargs.get("voice", True)),
+                sound_kind=str(kwargs.get("sound_kind") or "chime"),
+            )
+        except Exception:
+            pass
+
     def announce(
         self,
         title: str,
@@ -2231,6 +2308,12 @@ class VoiceAssistantController:
         ref_id: str = "",
     ):
         """Показать уведомление в системе и приложении, проиграть звук и озвучить."""
+        if kind not in ("alarm", "timer", "pomodoro"):
+            cfg = _load_tts_config()
+            if not cfg.get("notify_sound", True):
+                sound = False
+            if not cfg.get("notify_voice", True):
+                voice = False
         payload = {
             "kind": kind,
             "title": title,
@@ -3326,6 +3409,12 @@ class VoiceAssistantController:
         try:
             if getattr(self, "organizer", None) is not None:
                 self.organizer.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_automation_mod", None) is not None:
+                self._automation_mod.set_notify_callback(None)
+                self._automation_mod.stop_scheduler()
         except Exception:
             pass
         self.listener.stop()
