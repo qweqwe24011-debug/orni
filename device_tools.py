@@ -3511,20 +3511,45 @@ def _dlna_volume(dev: dict, action: str, args: dict) -> dict:
             raise DeviceToolError("укажите volume (0–100)")
         vol = _as_int(val, 50, 0, 100)
         _dlna_soap(rc, "SetVolume", {"InstanceID": 0, "Channel": "Master", "DesiredVolume": vol})
-        return {"ok": True, "action": "volume_set", "type": "dlna", "device": dev.get("name"), "volume": vol}
+        # Некоторые DLNA-приёмники (например, приложение-ресивер на Android TV)
+        # отвечают 200 OK, но не меняют громкость. Проверяем фактическое значение.
+        check = _dlna_soap(rc, "GetVolume", {"InstanceID": 0, "Channel": "Master"})
+        actual = _as_int(check.get("CurrentVolume"), 0, 0, 100)
+        if actual != vol:
+            raise DeviceToolError(
+                f"DLNA-устройство не изменило громкость (запрошено {vol}, сейчас {actual}); "
+                "похоже, DLNA-приёмник не управляет громкостью телевизора — "
+                "настройте телевизор как Chromecast (host/port 8009), ИК-пульт или HDMI-CEC"
+            )
+        return {"ok": True, "action": "volume_set", "type": "dlna", "device": dev.get("name"), "volume": actual}
     if action in ("volume_up", "volume_down"):
         vol = _dlna_soap(rc, "GetVolume", {"InstanceID": 0, "Channel": "Master"})
         cur = _as_int(vol.get("CurrentVolume"), 0, 0, 100)
         step = _as_int(args.get("step") or args.get("value") or 5, 5, 1, 100)
         new = max(0, min(100, cur + step if action == "volume_up" else cur - step))
         _dlna_soap(rc, "SetVolume", {"InstanceID": 0, "Channel": "Master", "DesiredVolume": new})
+        check = _dlna_soap(rc, "GetVolume", {"InstanceID": 0, "Channel": "Master"})
+        actual = _as_int(check.get("CurrentVolume"), 0, 0, 100)
+        if actual != new:
+            raise DeviceToolError(
+                f"DLNA-устройство не изменило громкость (запрошено {new}, сейчас {actual}); "
+                "похоже, DLNA-приёмник не управляет громкостью телевизора — "
+                "настройте телевизор как Chromecast (host/port 8009), ИК-пульт или HDMI-CEC"
+            )
         return {"ok": True, "action": action, "type": "dlna", "device": dev.get("name"),
-                "volume": new, "previous": cur}
+                "volume": actual, "previous": cur}
     if action in ("mute", "unmute"):
         flag = 1 if action == "mute" else 0
         _dlna_soap(rc, "SetMute", {"InstanceID": 0, "Channel": "Master", "DesiredMute": flag})
+        check = _dlna_soap(rc, "GetMute", {"InstanceID": 0, "Channel": "Master"})
+        actual = _truthy(check.get("CurrentMute"), False)
+        if actual != bool(flag):
+            raise DeviceToolError(
+                f"DLNA-устройство не изменило режим без звука (сейчас muted={actual}); "
+                "похоже, DLNA-приёмник не управляет звуком телевизора"
+            )
         return {"ok": True, "action": action, "type": "dlna", "device": dev.get("name"),
-                "muted": bool(flag)}
+                "muted": actual}
     raise DeviceToolError("неподдерживаемое действие громкости DLNA")
 
 
@@ -3671,6 +3696,7 @@ class _CastSession:
         self.src = "sender-0"
         self.req = 0
         self.transport_id: str | None = None
+        self.connected: set[str] = {"receiver-0"}
         self.volume: dict | None = None
         self.apps: list[dict] = []
 
@@ -3696,11 +3722,14 @@ class _CastSession:
                 pass
             raise DeviceToolError(f"ошибка TLS Chromecast {self.host}:{self.port}: {e}")
         self.sock.settimeout(self.timeout)
-        self._send(self.src, "receiver-0", "urn:x-cast:com.google.cast.receiver",
+        # Виртуальное соединение Cast v2 открывается в namespace tp.connection;
+        # CONNECT в namespace receiver устройство отклоняет (присылает CLOSE).
+        self._connect("receiver-0")
+
+    def _connect(self, dst: str):
+        self._send(self.src, dst, "urn:x-cast:com.google.cast.tp.connection",
                    {"type": "CONNECT", "origin": {}})
-        # ловим первичный RECEIVER_STATUS
-        self._read_until(lambda m: m.get("json", {}).get("type") == "RECEIVER_STATUS",
-                         timeout=self.timeout, apply_receiver=True)
+        self.connected.add(dst)
 
     def close(self):
         if self.sock is not None:
@@ -3826,6 +3855,9 @@ class _CastSession:
             self.launch_default_receiver()
         if not self.transport_id:
             raise DeviceToolError("Chromecast: не удалось получить transportId")
+        if self.transport_id not in self.connected:
+            self._connect(self.transport_id)
+            self.connected.add(self.transport_id)
         return self.transport_id
 
     def media_status(self, timeout: float = 6.0) -> dict | None:
@@ -3925,6 +3957,12 @@ def _cast_volume(host: str, port: int, timeout: int, action: str, args: dict) ->
                           "RECEIVER_STATUS", timeout=max(4, timeout), apply_receiver=True)
         if not msg:
             raise DeviceToolError("Chromecast не подтвердил изменение громкости")
+        # Первый RECEIVER_STATUS в ответ на SET_VOLUME часто содержит ещё старое
+        # значение, фактическое состояние приходит отдельным обновлением.
+        try:
+            cs.refresh_receiver(timeout=min(3, max(2, timeout)))
+        except DeviceToolError:
+            pass
         vol = cs.volume or {}
         return {"ok": True, "action": action if action not in ("volume",) else "volume_set",
                 "type": "chromecast", "host": host, "port": port,
@@ -4135,6 +4173,8 @@ def _tv_save(cfg: dict, args: dict) -> dict:
     typ = aliases.get(typ, typ)
     if typ == "shell" or typ not in _TV_TYPES:
         raise DeviceToolError("укажите type=dlna, chromecast, ir или cec")
+    if existing and existing.get("type") != typ:
+        existing = None  # при смене типа убираем устаревшие поля DLNA/Chromecast
     dev = dict(existing or {})
     dev["type"] = typ
     if typ == "dlna":
