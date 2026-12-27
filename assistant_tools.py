@@ -37,6 +37,7 @@ import xml.etree.ElementTree as ET
 import organizer as _organizer
 import system_tools as _system_tools
 import device_tools as _device_tools
+import comm_tools as _comm_tools
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 HELPERS_DIR = os.path.join(PROJECT_DIR, "helpers")
@@ -435,7 +436,8 @@ def system_context(extra_roots=None, web_enabled: bool = False) -> str:
         "read_image, ocr_image, take_screenshot, document, archive, clipboard, "
         "alarm, timer, stopwatch, reminder, calendar, todo, notes, shopping, "
         "habits, goals, power, media, apps, recording, system, packages, printer, "
-        "network, router, ssh, smarthome, tv, bluetooth, transfer"
+        "network, router, ssh, smarthome, tv, bluetooth, transfer, "
+        "mail, messenger, phone, browser, web, info"
     )
     if web_enabled:
         tools_line += ", web_search, web_fetch"
@@ -548,7 +550,19 @@ def system_context(extra_roots=None, web_enabled: bool = False) -> str:
         "никогда не пересказывай пароли/токены. Все действия с сетью и устройствами выполняй "
         "сразу, без подтверждения; если устройство не настроено или утилита недоступна — "
         "честно сообщи ошибку инструмента. Принятые файлы сохраняются в рабочую папку "
-        "transfers/, по Bluetooth — в bluetooth/."
+        "transfers/, по Bluetooth — в bluetooth/.\n"
+        "11. Коммуникации и интернет: mail (почта IMAP/SMTP: чтение, поиск, папки, черновики, "
+        "отправка с вложениями), messenger (Telegram Bot API, Matrix, WhatsApp: чаты, чтение, "
+        "отправка), phone (звонки и SMS через KDE Connect/GSConnect или ADB/Termux, контакты, "
+        "SMS, поиск телефона), browser (Playwright/Chromium: открыть страницу, найти текст, "
+        "кликнуть, заполнить форму, скачать файл, скриншот), web (веб-поиск, парсинг страниц, "
+        "конспект YouTube-видео по субтитрам/транскрипту, конспект текста), info (погода, "
+        "новости/RSS, курсы валют, маршруты, пробки, остановки транспорта). Пароли почты, "
+        "токены мессенджеров, ключи API и настройки сохраняй через action=save — инструмент "
+        "хранит их только в локальном ~/.config/voice-assistant/comm.json (права 600) и не "
+        "выводит в ответах; никогда не пересказывай пароли и токены. Для свежих данных "
+        "(погода, новости, курсы, поиск) сразу вызывай нужный инструмент, а не отвечай по "
+        "памяти. Если сервис не настроен или сеть недоступна — честно сообщи ошибку."
     )
 
 
@@ -3056,6 +3070,11 @@ for _dev_tool_name in _device_tools.TOOL_NAMES:
         lambda args, _ctx=None, _name=_dev_tool_name: _device_tools.execute_tool(_name, args)
     )
 
+for _comm_tool_name in _comm_tools.TOOL_NAMES:
+    _EXECUTORS[_comm_tool_name] = (
+        lambda args, _ctx=None, _name=_comm_tool_name: _comm_tools.execute_tool(_name, args)
+    )
+
 
 def action_label(name: str, args: dict) -> str:
     """Короткое описание действия для строки статуса в интерфейсе."""
@@ -3255,6 +3274,8 @@ def action_label(name: str, args: dict) -> str:
         return _system_tools.action_label(name, args)
     if name in _device_tools.TOOL_NAMES:
         return _device_tools.action_label(name, args)
+    if name in _comm_tools.TOOL_NAMES:
+        return _comm_tools.action_label(name, args)
     return f"инструмент {name}"
 
 
@@ -3795,7 +3816,7 @@ def _schemas() -> list[dict]:
             },
             ["action"],
         ),
-    ] + _system_tools.get_schemas() + _device_tools.get_schemas()
+    ] + _system_tools.get_schemas() + _device_tools.get_schemas() + _comm_tools.get_schemas()
 
 
 TOOL_SCHEMAS = _schemas()

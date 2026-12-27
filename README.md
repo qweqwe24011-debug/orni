@@ -298,6 +298,55 @@ flutter build linux --release
       передаётся `smbclient` через временный auth-файл 600 и удаляется после команды; SCP — через
       временный `SSH_ASKPASS`. Скачанные файлы по умолчанию сохраняются в `~/ornit-workspace/transfers/`
       (или в указанный `dest`/`path`).
+  - **Коммуникации и интернет** (`comm_tools/`, всё выполняется сразу, без подтверждений; пароли,
+    токены и API-ключи хранятся только локально в `~/.config/voice-assistant/comm.json` с правами
+    600 — путь меняется переменной `VOICE_ASSISTANT_COMM` — и никогда не возвращаются в ответах):
+    - `mail` — почта через **IMAP/SMTP**: `save`/`remove`/`accounts` (несколько аккаунтов; для
+      gmail/yandex/mail.ru/outlook/rambler серверы подставляются автоматически, пароль приложения
+      не выводится), `folders`, `list`/`search` (`folder`, `limit`, `unread`, `from`, `subject`,
+      `query`, `since`/`before`), `read` (`uid`, `mark_seen`, `save_attachments` — вложения
+      сохраняются в `~/ornit-workspace/mail`), `send` (`to`, `cc`, `bcc`, `subject`, `body`/`html`,
+      `attachments`, копия в «Отправленные»), `draft` (черновик в папке Drafts, можно с вложениями),
+      `send_draft`, `mark_read`/`mark_unread`, `delete` (в корзину или `permanent=true`).
+      Поддерживаются русские алиасы папок («Входящие», «Отправленные», «Черновики», «Корзина»),
+      MUTF-7 для не-ASCII папок и вложения до 25 МБ.
+    - `messenger` — мессенджеры: **Telegram** (Bot API: `getMe`, `getUpdates` с сохранением offset,
+      `sendMessage`), **Matrix** (Client-Server API: `whoami`, `joined_rooms`, имена комнат,
+      `messages`, `send`; комната по id или имени) и **WhatsApp** (отправка через Cloud API —
+      `cloud_token`, `phone_number_id`, либо локальный CLI `whatsapp-cli`/`wacli`/переменная
+      `VOICE_ASSISTANT_WHATSAPP_CLI` для чатов, чтения и отправки). Действия: `status`, `save`
+      (`messenger=telegram|matrix|whatsapp`, токены и адреса), `remove`, `chats`, `messages`/`read`
+      (`chat`/`room`/`to`, `limit`), `send` (`to`/`chat`/`room`, `text`).
+    - `phone` — звонки и SMS через телефон: **KDE Connect/GSConnect** (`kdeconnect-cli`: список
+      устройств, отправка SMS `--send-sms`, `--ring`/`--ping`) и **ADB** (устройства, контакты через
+      `content://com.android.contacts`, SMS через Termux API `termux-sms-list`/`termux-sms-send` или
+      `content://sms`, звонок `am start` `CALL`/`DIAL`, черновик SMS в приложении телефона
+      `composer=true`). Действия: `status`, `save` (`device_id` KDE Connect или `serial` ADB,
+      `backend=auto|kdeconnect|termux|adb`), `remove`, `contacts` (`query`), `sms`/`sms_list`
+      (`folder=inbox|sent|draft|all`, `query`, `limit`), `sms_send` (`to` — номер или имя контакта,
+      `text`), `call`/`dial` (`to`), `ring` (найти телефон).
+    - `browser` — управляемый браузер **Playwright + Chromium** (долгоживущая сессия, процессы не
+      перезапускаются между действиями): `open` (`url`, `wait_until`, `timeout`, `links`,
+      `screenshot`/`path`), `page` (текст и ссылки текущей страницы), `find` (`text` или
+      `selector`), `click` (`selector` или `text`), `fill` (`fields` — по `selector`/`name`/`label`/
+      `placeholder`; `submit=true` нажимает кнопку отправки), `download` (`selector` ссылки или
+      `url`, `save_dir`, `filename` — по умолчанию в `~/ornit-workspace/browser/downloads`),
+      `links`, `screenshot` (`path`, `full_page` — в `~/ornit-workspace/browser/screenshots`),
+      `back`/`forward`/`reload`/`close`/`status`. Запрещены не-HTTP(S) схемы (`file://`, `ftp://`).
+    - `web` — интернет без GUI: `search` (`query`, `limit` — через `web-search-plus-mcp`, запасной
+      путь — разбор выдачи DuckDuckGo/Bing), `page` (`url` — заголовок, описание, текст без
+      скриптов, ссылки, поля форм; `find`, `max_chars`, `links`, `save_to`), `youtube` (`url`/`id` —
+      субтитры/транскрипт через `yt-dlp`, если установлен, иначе captionTracks страницы YouTube и
+      `timedtext`; `lang=ru`, `max_chars`, автоматический экстрактивный конспект, `save_to`),
+      `summarize` (`text` — краткий конспект текста).
+    - `info` — полезная информация: `weather` (`city`/`lat`+`lon`, `days` 1–7 — Open-Meteo, запасной
+      путь `wttr.in`), `news`/`rss` (RSS/Atom: своя `url` или сохранённые/стандартные ленты,
+      `limit`, `query`), `currency` (курсы ЦБ РФ и open.er-api: `base=RUB`, `currencies=USD,EUR`,
+      `amount`, `date=YYYY-MM-DD`), `route` (`origin`, `destination`, `mode=driving|walking|cycling`
+      — OSRM + Nominatim, шаги и километры), `traffic` (`origin`+`destination` или `city` — TomTom
+      при сохранённом `tomtom_key`, иначе оценка задержки по маршруту OSRM), `stops`
+      (`location`/координаты, `radius` — остановки транспорта рядом через OpenStreetMap Overpass),
+      `status`, `save` (`default_city`, `feeds`, `tomtom_key`), `remove`.
   - **Чем занят пользователь**: `get_user_activity` — активное приложение и заголовок окна, плюс
     список открытых окон. На COSMIC (Wayland) используется протокол `zcosmic_toplevel_info_v1`
     через маленький помощник `helpers/active_window.c`, который собирается автоматически при первом
@@ -413,6 +462,14 @@ flutter build linux --release
   роутером (Keenetic/OpenWrt), SSH/Telnet, умный дом (Home Assistant/MQTT/Zigbee2MQTT), ТВ и
   колонки (DLNA/Chromecast/IR/CEC), Bluetooth и передача файлов (KDE Connect/ADB/SMB/SCP).
   Схемы и подписи действий подключаются в `assistant_tools.py`.
+- `comm_tools/` — инструменты коммуникаций и интернета 31–36: `_common.py` (локальный конфиг
+  `comm.json` с правами 600, маскирование и поиск секретов, HTTP-клиент с таймаутами/лимитом
+  размера, HTML-парсер), `mail_tool.py` (IMAP/SMTP, вложения, черновики, папки), `messenger_tool.py`
+  (Telegram Bot API, Matrix, WhatsApp Cloud API/CLI), `phone_tool.py` (KDE Connect, ADB/Termux,
+  SMS, звонки), `browser_tool.py` + `browser_runner.js` (Playwright/Chromium, сессия через
+  stdin/stdout JSON), `web_page_tool.py` (поиск, парсинг страниц, YouTube-субтитры и конспект),
+  `info_tool.py` (погода, RSS/новости, валюты, маршруты, пробки, остановки). Схемы и подписи
+  действий подключаются в `assistant_tools.py`.
 - `helpers/` — исходники и протокол Wayland-помощника `active_window` для COSMIC.
 - `rctrl-toggle.sh` — команда для глобального ярлыка правого Ctrl в COSMIC.
 - `hooks/transcription` — хук Handy.
@@ -458,6 +515,21 @@ flutter build linux --release
     `obexctl`, приём — `obexd`/`obexctl`;
   - передача файлов: `kdeconnect-cli` (KDE Connect), `adb` (Android platform-tools),
     `smbclient` (Samba), `scp` (OpenSSH).
+- для коммуникаций и интернета (31–36):
+  - почта и мессенджеры: только HTTP(S)/IMAP/SMTP из стандартной библиотеки Python и `requests`
+    (или встроенного `urllib`); для WhatsApp локально — `whatsapp-cli` или `wacli` (или путь в
+    `VOICE_ASSISTANT_WHATSAPP_CLI`); Telegram и Matrix работают через Bot API / Client-Server API
+    без дополнительных утилит;
+  - телефон: `kdeconnect-cli` (KDE Connect/GSConnect; для SMS на телефоне должен быть включён
+    соответствующий плагин) и/или `adb` (Android platform-tools; для SMS — Termux API
+    `termux-sms-list`/`termux-sms-send` или доступ к `content://sms`; для контактов — доступ к
+    `content://com.android.contacts`);
+  - браузер: Node.js + пакет `playwright` (на хосте — системный `/usr/share/nodejs`, `NODE_PATH`)
+    и установленный Chromium Playwright (`~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome`);
+    если Playwright не найден, `browser status` сообщает об этом, остальные инструменты работают;
+  - YouTube: опционально `yt-dlp` (если нет — используются captionTracks страницы YouTube и
+    `timedtext`); парсинг страниц и RSS/погода/валюты/маршруты/остановки дополнительных утилит не
+    требуют; для пробок TomTom нужен ключ `tomtom_key` (сохраняется в `comm.json`).
 
 ### API бэкенда (localhost)
 
@@ -569,6 +641,8 @@ flutter build linux --release
 | `VOICE_ASSISTANT_ORGANIZER` | `~/.config/voice-assistant/organizer.json` | файл планировщика и личных дел (будильники, таймеры, напоминания, календарь, задачи, заметки, покупки, привычки, цели) |
 | `VOICE_ASSISTANT_NOTIFY` | `1` | `0` — не показывать системные уведомления рабочего стола (звук, озвучка и событие `notification` остаются) |
 | `VOICE_ASSISTANT_DEVICES` | `~/.config/voice-assistant/devices.json` | файл настроек устройств (роутер, SSH/Telnet-хосты, умный дом, ТВ, цели передачи, псевдонимы Bluetooth; права 600, секреты не выводятся) |
+| `VOICE_ASSISTANT_COMM` | `~/.config/voice-assistant/comm.json` | файл настроек коммуникаций (почтовые аккаунты, Telegram/Matrix/WhatsApp, телефон, город/ленты RSS/ключ TomTom; права 600, пароли и токены не выводятся) |
+| `VOICE_ASSISTANT_WHATSAPP_CLI` | — | путь к локальному CLI WhatsApp (`whatsapp-cli`/`wacli`), если он не в `PATH` |
 
 ### Контекст в RAM, модель целиком в GPU (для небольшой VRAM)
 
