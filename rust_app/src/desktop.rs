@@ -60,7 +60,7 @@ pub fn schemas() -> Vec<Value> {
     ]
 }
 
-fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+pub(crate) fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "function",
         "function": {
@@ -92,42 +92,48 @@ pub async fn execute(name: &str, arguments: &str) -> Outcome {
         "system_audio" => system_audio(arguments).await,
         _ => Err(anyhow::anyhow!("Такой инструмент недоступен")),
     };
-    let (report, result) = match result {
-        Ok((detail, data)) => {
-            let files = data["files"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|file| file.as_str().map(str::to_owned))
-                .collect();
-            (
-                ActionReport {
-                    title: title(name).into(),
-                    detail,
-                    ok: true,
-                    files,
-                },
-                json!({"ok": true, "data": data}),
-            )
-        }
-        Err(error) => {
-            let detail = error.to_string();
-            let result = json!({"ok": false, "error": detail});
-            (
-                ActionReport {
-                    title: title(name).into(),
-                    detail,
-                    ok: false,
-                    files: Vec::new(),
-                },
-                result,
-            )
-        }
-    };
-    Outcome { report, result }
+    Outcome::from_result(title(name), result)
 }
 
-fn decode<T: DeserializeOwned>(args: &str) -> Result<T> {
+impl Outcome {
+    pub(crate) fn from_result(title: &'static str, result: Result<(String, Value)>) -> Self {
+        let (report, result) = match result {
+            Ok((detail, data)) => {
+                let files = data["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|file| file.as_str().map(str::to_owned))
+                    .collect();
+                (
+                    ActionReport {
+                        title: title.into(),
+                        detail,
+                        ok: true,
+                        files,
+                    },
+                    json!({"ok": true, "data": data}),
+                )
+            }
+            Err(error) => {
+                let detail = error.to_string();
+                let result = json!({"ok": false, "error": detail});
+                (
+                    ActionReport {
+                        title: title.into(),
+                        detail,
+                        ok: false,
+                        files: Vec::new(),
+                    },
+                    result,
+                )
+            }
+        };
+        Self { report, result }
+    }
+}
+
+pub(crate) fn decode<T: DeserializeOwned>(args: &str) -> Result<T> {
     serde_json::from_str(args).map_err(|_| anyhow::anyhow!("Переданы неверные параметры действия"))
 }
 

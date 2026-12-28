@@ -2,6 +2,7 @@ mod app;
 mod audio;
 mod desktop;
 mod model;
+mod screen;
 mod storage;
 
 fn main() -> anyhow::Result<()> {

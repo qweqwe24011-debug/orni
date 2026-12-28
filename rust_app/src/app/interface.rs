@@ -173,34 +173,60 @@ impl App {
             .show_separator_line(true)
             .frame(panel(CANVAS, Margin::symmetric(23, 10)))
             .show(ctx, |ui| {
-                let (_, (settings, thoughts)) = Sides::new().shrink_left().height(42.0).show(
-                    ui,
-                    |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(regular("ДИАЛОГ", 9.5, MUTED));
-                            let title = chat_title(&self.chat, "Новый диалог");
-                            ui.add(Label::new(emphasis(title, 18.0)).truncate())
-                                .on_hover_text(title);
-                        });
-                    },
-                    |ui| {
-                        let settings =
-                            icon_button(ui, Icon::Gear, "Настройки", Tone::Outline, 33.0, true);
-                        let thoughts = ui
-                            .add(
-                                Button::selectable(self.show_thoughts, "Мысли")
-                                    .min_size(vec2(64.0, 33.0)),
-                            )
-                            .on_hover_text("Показать размышления модели");
-                        (settings.clicked(), thoughts.clicked())
-                    },
-                );
+                let (_, (settings, thoughts, screen)) =
+                    Sides::new().shrink_left().height(42.0).show(
+                        ui,
+                        |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(regular("ДИАЛОГ", 9.5, MUTED));
+                                let title = chat_title(&self.chat, "Новый диалог");
+                                ui.add(Label::new(emphasis(title, 18.0)).truncate())
+                                    .on_hover_text(title);
+                            });
+                        },
+                        |ui| {
+                            let settings =
+                                icon_button(ui, Icon::Gear, "Настройки", Tone::Outline, 33.0, true);
+                            let thoughts = ui
+                                .add(
+                                    Button::selectable(self.show_thoughts, "Мысли")
+                                        .min_size(vec2(64.0, 33.0)),
+                                )
+                                .on_hover_text("Показать размышления модели");
+                            let label = if self.screen_pending.is_some() {
+                                "Доступ…"
+                            } else if self.screen_access.is_some() {
+                                "Экран: вкл"
+                            } else {
+                                "Экран"
+                            };
+                            let screen = ui
+                                .add_enabled(
+                                    !self.busy()
+                                        || self.screen_access.is_some()
+                                        || self.screen_pending.is_some(),
+                                    Button::selectable(
+                                        self.screen_access.is_some()
+                                            || self.screen_pending.is_some(),
+                                        label,
+                                    )
+                                    .min_size(vec2(60.0, 33.0)),
+                                )
+                                .on_hover_text(
+                                    "Доступ к одному экрану, мыши и клавиатуре · Esc останавливает",
+                                );
+                            (settings.clicked(), thoughts.clicked(), screen.clicked())
+                        },
+                    );
                 if settings {
                     self.open_settings();
                 }
                 if thoughts {
                     self.show_thoughts = !self.show_thoughts;
+                }
+                if screen {
+                    self.toggle_screen();
                 }
             });
     }
@@ -329,6 +355,8 @@ impl App {
             "Распознавание речи"
         } else if self.speaker.is_some() {
             "Озвучивание"
+        } else if self.screen_pending.is_some() {
+            "Ожидание разрешения системы"
         } else if self.wake.is_some() {
             "Скажите «Орнит»"
         } else {

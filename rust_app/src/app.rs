@@ -1,12 +1,17 @@
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, Sender},
+};
 
 use eframe::egui::{Context, Key, Modifiers};
 use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     audio::{self, Devices},
     desktop::ActionReport,
     model::{self, Client, Delta, Summary},
+    screen::ScreenAccess,
     storage::{Chat, MAX_CONTEXT, MIN_CONTEXT, Role, Settings, Store},
 };
 
@@ -24,6 +29,8 @@ enum Event {
     ApiModels(anyhow::Result<Vec<String>>),
     ModelChanged(anyhow::Result<()>),
     Devices(anyhow::Result<(Devices, Devices)>),
+    ScreenOpened(anyhow::Result<Arc<ScreenAccess>>),
+    ScreenClosed(Arc<ScreenAccess>),
 }
 
 #[derive(Clone)]
@@ -62,6 +69,8 @@ pub struct App {
     wake: Option<JoinHandle<()>>,
     wake_id: u64,
     wake_failed: bool,
+    screen_pending: Option<CancellationToken>,
+    screen_access: Option<Arc<ScreenAccess>>,
     draft: Option<Settings>,
     settings_page: settings::Page,
     local_models: Vec<String>,
@@ -109,6 +118,8 @@ impl App {
             wake: None,
             wake_id: 0,
             wake_failed: false,
+            screen_pending: None,
+            screen_access: None,
             draft: None,
             settings_page: settings::Page::Model,
             local_models: Vec::new(),
@@ -201,6 +212,7 @@ impl App {
         self.generating = true;
         let messages = self.chat.messages.clone();
         let settings = self.store.settings.clone();
+        let screen = self.screen_access.clone();
         let client = self.client.clone();
         let events = self.events.clone();
         let (stop, cancel) = oneshot::channel();
@@ -209,7 +221,7 @@ impl App {
             let result = tokio::select! {
                 biased;
                 _ = cancel => Ok(None),
-                done = client.chat(&settings, &messages, |delta| events.send(Event::Delta(delta))) => done.map(Some),
+                done = client.chat(&settings, &messages, screen, |delta| events.send(Event::Delta(delta))) => done.map(Some),
             };
             events.send(Event::Answer(result));
         });
@@ -276,6 +288,7 @@ impl App {
         if self.busy()
             || self.speaker.is_some()
             || self.draft.is_some()
+            || self.screen_pending.is_some()
             || self.wake_failed
             || self.wake.is_some()
             || !self.store.settings.wake_enabled
@@ -293,6 +306,7 @@ impl App {
     fn record_or_stop(&mut self) {
         if let Some(stop) = self.generation.take() {
             let _ = stop.send(());
+            self.stop_screen();
         } else if let Some(stop) = self.stop_recording.take() {
             let _ = stop.send(());
         } else if !self.busy() {
@@ -307,6 +321,60 @@ impl App {
             self.runtime.spawn(async move {
                 events.send(Event::Recorded(audio::record(&settings, receiver).await));
             });
+        }
+    }
+
+    fn toggle_screen(&mut self) {
+        if self.screen_access.is_some() || self.screen_pending.is_some() {
+            self.stop_screen();
+        } else if !self.busy() {
+            self.notice.clear();
+            self.stop_wake();
+            let stop = CancellationToken::new();
+            self.screen_pending = Some(stop.clone());
+            let events = self.events.clone();
+            let client = self.client.clone();
+            let settings = self.store.settings.clone();
+            self.runtime.spawn(async move {
+                events.send(Event::ScreenOpened(
+                    client.enable_screen(&settings, stop).await,
+                ));
+            });
+        }
+    }
+
+    fn stop_screen(&mut self) {
+        if let Some(stop) = &self.screen_pending {
+            stop.cancel();
+        }
+        if let Some(access) = self.screen_access.take() {
+            access.revoke();
+            if let Some(stop) = self.generation.take() {
+                let _ = stop.send(());
+            }
+        }
+    }
+
+    fn finish_screen_request(&mut self, result: anyhow::Result<Arc<ScreenAccess>>) {
+        let cancelled = self
+            .screen_pending
+            .take()
+            .is_some_and(|stop| stop.is_cancelled());
+        match result {
+            Ok(access) => {
+                if cancelled {
+                    access.revoke();
+                } else {
+                    self.screen_access = Some(access.clone());
+                }
+                let events = self.events.clone();
+                self.runtime.spawn(async move {
+                    access.watch().await;
+                    events.send(Event::ScreenClosed(access));
+                });
+            }
+            Err(error) if !cancelled => self.notice(error),
+            Err(_) => {}
         }
     }
 
@@ -349,6 +417,17 @@ impl App {
                     self.inputs = inputs;
                     self.outputs = outputs;
                 }
+                Event::ScreenOpened(result) => self.finish_screen_request(result),
+                Event::ScreenClosed(access) => {
+                    if self
+                        .screen_access
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &access))
+                    {
+                        self.stop_screen();
+                        self.notice = "Доступ к экрану завершён".into();
+                    }
+                }
                 Event::LocalModels(Err(error))
                 | Event::ApiModels(Err(error))
                 | Event::Devices(Err(error)) => self.notice(error),
@@ -387,7 +466,11 @@ impl App {
         if let Some(name) = settings.model.strip_prefix("api:") {
             anyhow::ensure!(!name.trim().is_empty(), "Укажите имя API-модели после api:");
         }
+        let model_changed = self.store.settings.model != settings.model;
         self.store.save_settings(settings)?;
+        if model_changed {
+            self.stop_screen();
+        }
         self.wake_failed = false;
         Ok(())
     }
@@ -442,6 +525,7 @@ impl eframe::App for App {
             }
             if ctx.input(|input| input.key_pressed(Key::Escape)) {
                 self.stop_speech();
+                self.stop_screen();
                 if self.generating || self.recording {
                     self.record_or_stop();
                 }
