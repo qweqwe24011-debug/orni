@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     audio::{self, Devices, WakePhase},
     desktop::ActionReport,
+    local,
     model::{self, Client, Delta, Summary},
     screen::ScreenAccess,
     storage::{Chat, MAX_CONTEXT, MIN_CONTEXT, Role, Settings, Store},
@@ -29,7 +30,6 @@ enum Event {
     AudioError(String),
     LocalModels(anyhow::Result<Vec<String>>),
     ApiModels(anyhow::Result<Vec<String>>),
-    ModelChanged(anyhow::Result<()>),
     Devices(anyhow::Result<(Devices, Devices)>),
     ScreenOpened(anyhow::Result<Arc<ScreenAccess>>),
     ScreenClosed(Arc<ScreenAccess>),
@@ -80,10 +80,7 @@ pub struct App {
     api_models: Vec<String>,
     inputs: Devices,
     outputs: Devices,
-    pull_name: String,
-    model_changing: bool,
     delete_chat: Option<String>,
-    delete_model: Option<String>,
 }
 
 impl App {
@@ -130,10 +127,7 @@ impl App {
             api_models: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
-            pull_name: String::new(),
-            model_changing: false,
             delete_chat: None,
-            delete_model: None,
         };
         app.refresh_models();
         app
@@ -148,10 +142,9 @@ impl App {
     }
 
     fn refresh_models(&self) {
-        let client = self.client.clone();
         let events = self.events.clone();
-        self.runtime.spawn(async move {
-            events.send(Event::LocalModels(client.local_models().await));
+        self.runtime.spawn_blocking(move || {
+            events.send(Event::LocalModels(local::models()));
         });
     }
 
@@ -171,20 +164,6 @@ impl App {
             events.send(Event::Devices(
                 inputs.and_then(|inputs| outputs.map(|outputs| (inputs, outputs))),
             ));
-        });
-    }
-
-    fn change_model_files(&mut self, model: String, delete: bool) {
-        self.model_changing = true;
-        let client = self.client.clone();
-        let events = self.events.clone();
-        self.runtime.spawn(async move {
-            let result = if delete {
-                client.delete(&model).await
-            } else {
-                client.pull(&model).await
-            };
-            events.send(Event::ModelChanged(result));
         });
     }
 
@@ -466,16 +445,6 @@ impl App {
                 Event::LocalModels(Err(error))
                 | Event::ApiModels(Err(error))
                 | Event::Devices(Err(error)) => self.notice(error),
-                Event::ModelChanged(result) => {
-                    self.model_changing = false;
-                    match result {
-                        Ok(()) => {
-                            self.notice = "Список моделей обновлён".into();
-                            self.refresh_models();
-                        }
-                        Err(error) => self.notice(error),
-                    }
-                }
             }
         }
         if self.speaker.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -529,27 +498,13 @@ impl App {
                 },
             );
         }
-        if let Some(model) = self.delete_model.clone() {
-            settings::confirm(
-                ctx,
-                "Удалить модель?",
-                &format!("Ollama удалит установленную модель «{model}»."),
-                |accepted| {
-                    self.delete_model = None;
-                    if accepted && !self.busy() && !self.model_changing {
-                        self.change_model_files(model.clone(), true);
-                    }
-                },
-            );
-        }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.apply_events();
-        let capture =
-            self.draft.is_none() && self.delete_chat.is_none() && self.delete_model.is_none();
+        let capture = self.draft.is_none() && self.delete_chat.is_none();
         if capture {
             if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Space)) {
                 self.record_or_stop();

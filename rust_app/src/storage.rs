@@ -24,7 +24,8 @@ const MAX_CHATS: usize = 200;
 pub struct Settings {
     pub model: String,
     pub num_ctx: u32,
-    pub ollama_batch_size: u32,
+    #[serde(alias = "ollama_batch_size")]
+    pub llama_batch_size: u32,
     pub think: bool,
     pub wake_enabled: bool,
     pub api_base_url: String,
@@ -41,13 +42,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            model: var_or("OLLAMA_MODEL", "ornith-1.5:9b"),
+            model: var_or("ORNIT_MODEL", "ornith-1.5:9b"),
             num_ctx: env::var("VOICE_ASSISTANT_NUM_CTX")
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(32_768)
                 .clamp(MIN_CONTEXT, MAX_CONTEXT),
-            ollama_batch_size: 0,
+            llama_batch_size: 0,
             think: enabled("VOICE_ASSISTANT_THINK"),
             wake_enabled: false,
             api_base_url: var_or("VOICE_ASSISTANT_API_BASE", ""),

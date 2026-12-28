@@ -1,14 +1,13 @@
 #!/bin/bash
-# Запуск голосового ассистента (Flutter-интерфейс + headless Python-движок).
-# Активная модель выбирается в настройках и хранится в settings.json.
-# Размышления включаются автоматически для моделей с их поддержкой.
+# Запуск Орнита. --legacy запускает предыдущую версию Flutter + Python.
 cd "$(dirname "$0")" || exit 1
 PROJECT_DIR="$PWD"
 
-if [ "${1:-}" = "--rust" ]; then
-    shift
+if [ "${1:-}" != "--legacy" ]; then
+    if [ "${1:-}" = "--rust" ]; then shift; fi
     exec cargo run --release --locked --manifest-path "$PROJECT_DIR/rust_app/Cargo.toml" -- "$@"
 fi
+shift
 
 export OLLAMA_MODEL="${OLLAMA_MODEL:-ministral-3:8b}"
 export VOICE_ASSISTANT_THINK="${VOICE_ASSISTANT_THINK:-1}"

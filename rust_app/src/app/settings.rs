@@ -5,6 +5,7 @@ use eframe::egui::{
 
 use crate::{
     audio::Devices,
+    local,
     storage::{MAX_CONTEXT, MIN_CONTEXT, Settings},
 };
 
@@ -115,7 +116,7 @@ impl App {
                 Err(error) => self.notice(error),
             },
             Action::Close => return,
-            Action::Continue if self.delete_model.is_none() && modal.should_close() => return,
+            Action::Continue if modal.should_close() => return,
             Action::Continue => {}
         }
         self.draft = Some(draft);
@@ -127,12 +128,12 @@ impl App {
             section_label(
                 ui,
                 "Активная модель",
-                "Выберите установленную модель или введите её имя.",
+                "Выберите локальную модель llama.cpp или настройте внешний API.",
             );
             field(ui, &mut draft.model, "Имя модели", false);
             ui.horizontal_wrapped(|ui| {
                 ComboBox::from_id_salt("local-models")
-                    .selected_text("Модели Ollama")
+                    .selected_text("Модели GGUF")
                     .width(144.0)
                     .show_ui(ui, |ui| {
                         if self.local_models.is_empty() {
@@ -145,26 +146,21 @@ impl App {
                 if ui.button("Обновить").clicked() {
                     self.refresh_models();
                 }
-                if self.local_models.contains(&draft.model)
-                    && ui
-                        .add_enabled(
-                            !self.model_changing && !self.busy(),
-                            Button::new("Удалить…"),
-                        )
-                        .clicked()
+                if ui.button("Папка моделей").clicked()
+                    && let Err(error) = local::open_models_folder()
                 {
-                    self.delete_model = Some(draft.model.clone());
+                    self.notice(error);
                 }
             });
             rule(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.label(emphasis("Контекст", 12.0));
                 ui.add(DragValue::new(&mut draft.num_ctx).range(MIN_CONTEXT..=MAX_CONTEXT));
-                ui.checkbox(&mut draft.think, "Размышления в Ollama");
+                ui.checkbox(&mut draft.think, "Размышления");
             });
             ui.horizontal(|ui| {
-                ui.label(regular("Пакет токенов Ollama", 12.0, MUTED));
-                ui.add(DragValue::new(&mut draft.ollama_batch_size).range(0..=u32::MAX))
+                ui.label(regular("Пакет токенов llama.cpp", 12.0, MUTED));
+                ui.add(DragValue::new(&mut draft.llama_batch_size).range(0..=u32::MAX))
                     .on_hover_text(
                         "Меньший пакет может снизить расход видеопамяти при обработке запроса",
                     );
@@ -173,29 +169,11 @@ impl App {
         });
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            Sides::new().show(
+            section_label(
                 ui,
-                |ui| ui.label(emphasis("Загрузка модели", 14.0)),
-                |ui| ui.hyperlink_to("Каталог Ollama ↗", "https://ollama.com/search"),
+                "Добавление модели",
+                "Поместите файл .gguf в папку моделей и обновите список. Для изображений добавьте проектор с тем же именем и суффиксом .mmproj.gguf.",
             );
-            let can_load = !self.model_changing && !self.pull_name.trim().is_empty();
-            let load = Sides::new()
-                .shrink_left()
-                .show(
-                    ui,
-                    |ui| field(ui, &mut self.pull_name, "Например: ornith-1.5:9b", false),
-                    |ui| ui.add_enabled(can_load, Button::new("Загрузить")).clicked(),
-                )
-                .1;
-            if load {
-                self.change_model_files(self.pull_name.trim().to_owned(), false);
-            }
-            if self.model_changing {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0));
-                    ui.label(regular("Ollama выполняет операцию с моделью…", 12.0, MUTED));
-                });
-            }
         });
     }
 

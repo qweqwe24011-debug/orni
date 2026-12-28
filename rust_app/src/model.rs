@@ -14,8 +14,9 @@ use tokio_util::{io::StreamReader, sync::CancellationToken};
 
 use crate::{
     desktop::{self, ActionReport},
+    local::{self, Local},
     screen::{self, ScreenAccess},
-    storage::{Message, Settings, Stats, var_or},
+    storage::{Message, Settings, Stats},
 };
 
 const SYSTEM_PROMPT: &str = "Ты — Орнит, локальный голосовой ассистент. Отвечай на языке пользователя. \
@@ -40,8 +41,7 @@ const MAX_ARGUMENT_BYTES: usize = 8192;
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    local_http: reqwest::Client,
-    ollama: [String; 2],
+    local: Local,
 }
 
 pub enum Delta {
@@ -61,7 +61,6 @@ pub struct Summary {
 enum RequestError {
     Network,
     Status(StatusCode),
-    ThinkUnsupported,
     ToolsUnsupported,
     Invalid(String),
 }
@@ -71,7 +70,6 @@ impl RequestError {
         match self {
             Self::Network => "Нет ответа от модели. Проверьте соединение и настройки.".into(),
             Self::Status(code) => format!("Сервер модели ответил HTTP {code}"),
-            Self::ThinkUnsupported => "Модель не поддерживает режим размышлений".into(),
             Self::ToolsUnsupported => "Модель не поддерживает вызов инструментов".into(),
             Self::Invalid(message) => message.clone(),
         }
@@ -90,14 +88,14 @@ struct ChatSession<'a> {
     settings: &'a Settings,
     model: &'a str,
     url: Url,
+    http: reqwest::Client,
     external: bool,
-    think: bool,
     tools: bool,
     screen: Option<Arc<ScreenAccess>>,
 }
 
 impl ChatSession<'_> {
-    fn request(&self, http: &reqwest::Client, history: &[Value]) -> RequestBuilder {
+    fn request(&self, history: &[Value]) -> RequestBuilder {
         let mut body = json!({"model": self.model, "messages": history, "stream": true});
         if self.tools {
             let mut tools = desktop::schemas();
@@ -106,17 +104,14 @@ impl ChatSession<'_> {
             }
             body["tools"] = json!(tools);
         }
-        let mut request = http.post(self.url.clone());
+        let mut request = self
+            .http
+            .post(self.url.clone())
+            .header("Accept", "text/event-stream");
         if self.external {
-            request =
-                authorize(request, &self.settings.api_key).header("Accept", "text/event-stream");
+            request = authorize(request, &self.settings.api_key);
         } else {
-            body["think"] = json!(self.think);
-            let mut options = json!({"num_ctx": self.settings.num_ctx});
-            if self.settings.ollama_batch_size > 0 {
-                options["num_batch"] = json!(self.settings.ollama_batch_size);
-            }
-            body["options"] = options;
+            body["stream_options"] = json!({"include_usage": true});
         }
         request.json(&body)
     }
@@ -124,19 +119,13 @@ impl ChatSession<'_> {
 
 impl Client {
     pub fn new() -> Result<Self> {
-        let builder = || {
-            reqwest::Client::builder()
+        Ok(Self {
+            http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(4))
                 .timeout(RESPONSE_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
-        };
-        Ok(Self {
-            http: builder().build()?,
-            local_http: builder().no_proxy().build()?,
-            ollama: [
-                var_or("OLLAMA_URL", "http://127.0.0.1:11434"),
-                var_or("LOCAL_OLLAMA_URL", "http://127.0.0.1:11435"),
-            ],
+                .build()?,
+            local: Local::default(),
         })
     }
 
@@ -155,18 +144,25 @@ impl Client {
             .trim();
         ensure!(!model.is_empty(), "Выберите модель");
         let screen = screen.filter(|access| !external && access.active() && access.model == model);
-        let servers = if external {
-            std::slice::from_ref(&settings.api_base_url)
+        let start = Instant::now();
+        let (url, http) = if external {
+            (
+                endpoint(&settings.api_base_url, "chat/completions")?,
+                self.http.clone(),
+            )
         } else {
-            &self.ollama[..]
+            (
+                Url::parse(local::CHAT_URL)?,
+                self.local.client(settings, model).await?,
+            )
         };
         let prompt = if screen.is_some() {
             format!("{SYSTEM_PROMPT}\n{SCREEN_RULES}")
         } else {
             SYSTEM_PROMPT.into()
         };
-        let mut base_history = vec![json!({"role": "system", "content": prompt})];
-        base_history.extend(messages.iter().filter_map(|message| {
+        let mut history = vec![json!({"role": "system", "content": prompt})];
+        history.extend(messages.iter().filter_map(|message| {
             let content = if message.content.trim().is_empty() {
                 if message.actions.is_empty() {
                     return None;
@@ -182,54 +178,24 @@ impl Client {
             };
             Some(json!({"role": message.role, "content": content}))
         }));
-        let start = Instant::now();
-        let mut last_error = RequestError::Network;
-        for (index, base) in servers.iter().enumerate() {
-            if index > 0 && (screen.is_some() || base == &servers[0]) {
-                break;
-            }
-            let url = if let Some(access) = &screen {
-                access.endpoint.clone()
-            } else {
-                endpoint(
-                    base,
-                    if external {
-                        "chat/completions"
-                    } else {
-                        "api/chat"
-                    },
-                )?
-            };
-            let mut session = ChatSession {
-                settings,
-                model,
-                url,
-                external,
-                think: !external && settings.think,
-                tools: true,
-                screen: screen.clone(),
-            };
-            let mut history = base_history.clone();
-            match self
-                .request_round(&mut session, &mut history, true, &mut publish)
-                .await
-            {
-                Ok(first) => {
-                    let mut summary = self
-                        .finish_chat(session, history, first, &mut publish)
-                        .await?;
-                    summary.stats.elapsed_s = Some(start.elapsed().as_secs_f64());
-                    return Ok(summary);
-                }
-                Err(error) => last_error = error,
-            }
-            if !last_error.retryable()
-                && !matches!(last_error, RequestError::Status(StatusCode::NOT_FOUND))
-            {
-                break;
-            }
-        }
-        bail!("{}", last_error.message())
+        let mut session = ChatSession {
+            settings,
+            model,
+            url,
+            http,
+            external,
+            tools: true,
+            screen,
+        };
+        let first = self
+            .request_round(&mut session, &mut history, true, &mut publish)
+            .await
+            .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
+        let mut summary = self
+            .finish_chat(session, history, first, &mut publish)
+            .await?;
+        summary.stats.elapsed_s = Some(start.elapsed().as_secs_f64());
+        Ok(summary)
     }
 
     async fn request_round(
@@ -241,38 +207,19 @@ impl Client {
     ) -> std::result::Result<Round, RequestError> {
         let mut retried = false;
         loop {
-            let http = if let Some(access) = &session.screen {
-                if !access.active() {
-                    return Err(RequestError::Invalid("Доступ к экрану остановлен".into()));
-                }
-                if history.iter().any(|message| message["images"].is_array()) {
-                    let base = access
-                        .endpoint
-                        .as_str()
-                        .strip_suffix("/api/chat")
-                        .unwrap_or_default();
-                    if !self.can_see_screen(base, &access.model).await {
-                        return Err(RequestError::Invalid(
-                            "Локальная модель больше недоступна, кадр не отправлен".into(),
-                        ));
-                    }
-                    if !access.active() {
-                        return Err(RequestError::Invalid("Доступ к экрану остановлен".into()));
-                    }
-                }
-                &self.local_http
-            } else {
-                &self.http
-            };
+            if session
+                .screen
+                .as_ref()
+                .is_some_and(|access| !access.active())
+            {
+                return Err(RequestError::Invalid("Доступ к экрану остановлен".into()));
+            }
             let result = async {
-                let response = checked(session.request(http, history), true).await?;
-                read_round(response, session.external, publish).await
+                let response = checked(session.request(history), true).await?;
+                read_round(response, publish).await
             }
             .await;
             match result {
-                Err(RequestError::ThinkUnsupported) if session.think => {
-                    session.think = false;
-                }
                 Err(RequestError::ToolsUnsupported) if session.tools && allow_chat_only => {
                     session.tools = false;
                     history[0]["content"] = json!(CHAT_ONLY_PROMPT);
@@ -318,7 +265,7 @@ impl Client {
                 "Достигнут предел действий за один запрос"
             );
 
-            history.push(round.assistant_message(session.external)?);
+            history.push(round.assistant_message()?);
             attempts += round.calls.len();
             let mut image = None;
             for call in round.calls.values() {
@@ -362,7 +309,7 @@ impl Client {
                     publish(Delta::ActionDone(outcome.report));
                     outcome.result
                 };
-                history.push(call.tool_message(result, session.external));
+                history.push(call.tool_message(result));
             }
             if let Some(image) = image {
                 if let Some(index) = previous_image.replace(history.len()) {
@@ -389,161 +336,20 @@ impl Client {
         let model = settings.model.trim();
         ensure!(
             !model.is_empty() && !model.starts_with("api:"),
-            "Для работы с экраном выберите локальную модель Ollama"
+            "Для работы с экраном выберите локальную модель llama.cpp"
         );
-        let find = async {
-            for base in &self.ollama {
-                let Ok(chat) = endpoint(base, "api/chat") else {
-                    continue;
-                };
-                if !local_screen_url(&chat) {
-                    continue;
-                }
-                if self.can_see_screen(base, model).await {
-                    return Ok(chat);
-                }
-            }
-            bail!(
-                "Для экрана нужна доступная локальная модель с поддержкой изображений и инструментов"
-            );
-        };
-        let chat = tokio::select! {
-            biased;
-            _ = stop.cancelled() => bail!("Запуск управления экраном отменён"),
-            result = find => result?,
-        };
-        ScreenAccess::connect(model.to_owned(), chat, stop).await
-    }
-
-    async fn can_see_screen(&self, base: &str, model: &str) -> bool {
-        let verify = async {
-            let tags: Value = self
-                .local_http
-                .get(endpoint(base, "api/tags")?)
-                .timeout(LIST_TIMEOUT)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let name_with_tag = format!("{model}:latest");
-            ensure!(
-                tags["models"]
-                    .as_array()
-                    .is_some_and(|models| models.iter().any(|entry| {
-                        entry["name"]
-                            .as_str()
-                            .is_some_and(|name| name == model || name == name_with_tag)
-                            && entry["size"].as_u64().is_some_and(|size| size > 0)
-                            && !remotely_hosted(entry)
-                    })),
-                "Веса модели не найдены на локальном сервере"
-            );
-            let details: Value = self
-                .local_http
-                .post(endpoint(base, "api/show")?)
-                .timeout(LIST_TIMEOUT)
-                .json(&json!({"model": model}))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let capabilities = details["capabilities"]
-                .as_array()
-                .context("Не указаны возможности модели")?;
-            ensure!(
-                !remotely_hosted(&details)
-                    && capabilities.iter().any(|item| item == "vision")
-                    && capabilities.iter().any(|item| item == "tools"),
-                "Модель не поддерживает управление экраном"
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        verify.await.is_ok()
-    }
-
-    pub async fn local_models(&self) -> Result<Vec<String>> {
-        let (system, local) = tokio::join!(self.tags(&self.ollama[0]), self.tags(&self.ollama[1]));
-        match (system, local) {
-            (Ok(mut system), Ok(local)) => {
-                system.extend(local);
-                system.sort_unstable();
-                system.dedup();
-                Ok(system)
-            }
-            (Ok(models), Err(_)) | (Err(_), Ok(models)) => Ok(models),
-            (Err(error), Err(_)) => Err(error),
-        }
-    }
-
-    async fn tags(&self, base: &str) -> Result<Vec<String>> {
-        let request = self
-            .http
-            .get(endpoint(base, "api/tags")?)
-            .timeout(LIST_TIMEOUT);
-        response_names(request, "models", "name").await
+        ensure!(
+            local::supports_vision(model)?,
+            "Для экрана нужен файл проектора .mmproj.gguf для выбранной модели"
+        );
+        ScreenAccess::connect(model.to_owned(), stop).await
     }
 
     pub async fn api_models(&self, settings: &Settings) -> Result<Vec<String>> {
         let url = endpoint(&settings.api_base_url, "models")?;
         let request = authorize(self.http.get(url), &settings.api_key).timeout(LIST_TIMEOUT);
-        response_names(request, "data", "id").await
+        response_names(request).await
     }
-
-    pub async fn pull(&self, model: &str) -> Result<()> {
-        let request = self
-            .http
-            .post(endpoint(&self.ollama[0], "api/pull")?)
-            .timeout(Duration::from_secs(3600))
-            .json(&json!({"model": model, "stream": false}));
-        let response = checked(request, false)
-            .await
-            .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
-        let value: Value = response
-            .json()
-            .await
-            .map_err(|_| anyhow::anyhow!("Некорректный ответ Ollama"))?;
-        ensure!(
-            value["status"] == "success",
-            "Ollama не подтвердила загрузку модели"
-        );
-        Ok(())
-    }
-
-    pub async fn delete(&self, model: &str) -> Result<()> {
-        let mut last_error = RequestError::Status(StatusCode::NOT_FOUND);
-        for base in &self.ollama {
-            let url = endpoint(base, "api/delete")?;
-            let request = self.http.delete(url).json(&json!({"model": model}));
-            match checked(request, false).await {
-                Ok(_) => return Ok(()),
-                Err(
-                    error @ (RequestError::Network | RequestError::Status(StatusCode::NOT_FOUND)),
-                ) => {
-                    last_error = error;
-                }
-                Err(error) => bail!("{}", error.message()),
-            }
-        }
-        bail!("{}", last_error.message())
-    }
-}
-
-fn local_screen_url(url: &Url) -> bool {
-    url.host_str()
-        .and_then(|host| {
-            host.trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .ok()
-        })
-        .is_some_and(|ip| ip.is_loopback())
-}
-
-fn remotely_hosted(model: &Value) -> bool {
-    ["remote_model", "remote_host"]
-        .into_iter()
-        .any(|field| model[field].as_str().is_some_and(|value| !value.is_empty()))
 }
 
 pub fn endpoint(base: &str, path: &str) -> Result<Url> {
@@ -593,9 +399,6 @@ async fn checked(
                 || value.contains("not available")
                 || value.contains("not allowed")
                 || value.contains("unrecognized");
-            if unsupported && value.contains("think") {
-                return Err(RequestError::ThinkUnsupported);
-            }
             if unsupported && (value.contains("tool") || value.contains("function call")) {
                 return Err(RequestError::ToolsUnsupported);
             }
@@ -604,7 +407,7 @@ async fn checked(
     Err(RequestError::Status(status))
 }
 
-async fn response_names(request: RequestBuilder, field: &str, name: &str) -> Result<Vec<String>> {
+async fn response_names(request: RequestBuilder) -> Result<Vec<String>> {
     let response = checked(request, false)
         .await
         .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
@@ -612,11 +415,11 @@ async fn response_names(request: RequestBuilder, field: &str, name: &str) -> Res
         .json::<Value>()
         .await
         .map_err(|_| anyhow::anyhow!("Некорректный список моделей"))?;
-    let mut names: Vec<_> = data[field]
+    let mut names: Vec<_> = data["data"]
         .as_array()
         .context("Сервер не вернул список моделей")?
         .iter()
-        .filter_map(|entry| entry[name].as_str().map(str::to_owned))
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -631,12 +434,8 @@ struct ToolCall {
 }
 
 impl ToolCall {
-    fn tool_message(&self, result: Value, external: bool) -> Value {
-        if external {
-            json!({"role": "tool", "tool_call_id": self.id, "content": result.to_string()})
-        } else {
-            json!({"role": "tool", "tool_name": self.name, "content": result.to_string()})
-        }
+    fn tool_message(&self, result: Value) -> Value {
+        json!({"role": "tool", "tool_call_id": self.id, "content": result.to_string()})
     }
 }
 
@@ -650,24 +449,13 @@ struct Round {
 }
 
 impl Round {
-    fn accept_calls(&mut self, message: &Value, external: bool) -> Result<()> {
+    fn accept_calls(&mut self, message: &Value) -> Result<()> {
         let Some(items) = message["tool_calls"].as_array() else {
             return Ok(());
         };
-        let first_new = self
-            .calls
-            .last_key_value()
-            .map_or(0, |(&index, _)| index.saturating_add(1));
         for (position, item) in items.iter().enumerate() {
             let function = &item["function"];
-            let index = item["index"]
-                .as_u64()
-                .or_else(|| function["index"].as_u64())
-                .unwrap_or(if external {
-                    position as u64
-                } else {
-                    first_new.saturating_add(position as u64)
-                });
+            let index = item["index"].as_u64().unwrap_or(position as u64);
             ensure!(
                 self.calls.contains_key(&index) || self.calls.len() < MAX_ACTIONS,
                 "Модель запросила слишком много действий"
@@ -676,12 +464,11 @@ impl Round {
             if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) {
                 call.id = id.into();
             }
-            if let Some(name) = function["name"].as_str().filter(|name| !name.is_empty()) {
-                if external && call.name != name {
-                    call.name.push_str(name);
-                } else {
-                    call.name = name.into();
-                }
+            if let Some(name) = function["name"]
+                .as_str()
+                .filter(|name| !name.is_empty() && *name != call.name)
+            {
+                call.name.push_str(name);
             }
             match &function["arguments"] {
                 Value::Object(_) => call.arguments = function["arguments"].to_string(),
@@ -699,36 +486,21 @@ impl Round {
         Ok(())
     }
 
-    fn assistant_message(&self, external: bool) -> Result<Value> {
+    fn assistant_message(&self) -> Result<Value> {
         let mut ids = std::collections::BTreeSet::new();
         let mut calls = Vec::with_capacity(self.calls.len());
-        for (&index, call) in &self.calls {
+        for call in self.calls.values() {
             ensure!(!call.name.is_empty(), "Модель не указала имя инструмента");
-            if external {
-                ensure!(
-                    !call.id.is_empty() && ids.insert(&call.id),
-                    "Модель вернула неверный идентификатор действия"
-                );
-                calls.push(json!({"id": call.id, "type": "function",
-                    "function": {"name": call.name, "arguments": call.arguments}}));
-            } else {
-                let args = serde_json::from_str::<Value>(&call.arguments)
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({}));
-                calls.push(
-                    json!({"function": {"index": index, "name": call.name, "arguments": args}}),
-                );
-            }
+            ensure!(
+                !call.id.is_empty() && ids.insert(&call.id),
+                "Модель вернула неверный идентификатор действия"
+            );
+            calls.push(json!({"id": call.id, "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments}}));
         }
         let mut result = json!({"role": "assistant", "content": self.content, "tool_calls": calls});
         if !self.thinking.is_empty() {
-            let field = if external {
-                "reasoning_content"
-            } else {
-                "thinking"
-            };
-            result[field] = json!(self.thinking);
+            result["reasoning_content"] = json!(self.thinking);
         }
         Ok(result)
     }
@@ -736,7 +508,6 @@ impl Round {
 
 async fn read_round(
     response: Response,
-    external: bool,
     publish: &mut impl FnMut(Delta),
 ) -> std::result::Result<Round, RequestError> {
     let stream = StreamReader::new(
@@ -747,20 +518,12 @@ async fn read_round(
     let reader = BufReader::new(stream);
     let mut round = Round::default();
     let mut emitted = false;
-    read_frames(reader, external, |frame| {
+    read_frames(reader, |frame| {
         if frame.get("error").is_some_and(|error| !error.is_null()) {
             bail!("Сервер не смог завершить ответ модели");
         }
-        let message = if external {
-            &frame["choices"][0]["delta"]
-        } else {
-            &frame["message"]
-        };
-        let thought = if external {
-            &message["reasoning_content"]
-        } else {
-            &message["thinking"]
-        };
+        let message = &frame["choices"][0]["delta"];
+        let thought = &message["reasoning_content"];
         if let Some(text) = thought.as_str().filter(|text| !text.is_empty()) {
             emitted = true;
             round.thinking.push_str(text);
@@ -771,37 +534,18 @@ async fn read_round(
             round.content.push_str(text);
             publish(Delta::Answer(text.to_owned()));
         }
-        round.accept_calls(message, external)?;
-        let end = if external {
-            &frame["choices"][0]["finish_reason"]
-        } else {
-            &frame["done_reason"]
-        };
+        round.accept_calls(message)?;
+        let end = &frame["choices"][0]["finish_reason"];
         round.truncated |= matches!(end.as_str(), Some("length" | "content_filter"));
-        if external {
-            round.summary.context_used = frame["usage"]["total_tokens"]
-                .as_u64()
-                .unwrap_or(round.summary.context_used);
-            round.summary.stats.eval_count = frame["usage"]["completion_tokens"]
-                .as_u64()
-                .or(round.summary.stats.eval_count);
-        } else if frame["done"] == true {
-            round.summary.stats.eval_count = frame["eval_count"].as_u64();
-            round.summary.context_used = frame["prompt_eval_count"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(round.summary.stats.eval_count.unwrap_or(0));
-            if let Some(duration) = frame["eval_duration"]
-                .as_u64()
-                .filter(|duration| *duration > 0)
-            {
-                round.summary.stats.tok_per_s = round
-                    .summary
-                    .stats
-                    .eval_count
-                    .map(|count| count as f64 * 1e9 / duration as f64);
-            }
-        }
+        round.summary.context_used = frame["usage"]["total_tokens"]
+            .as_u64()
+            .unwrap_or(round.summary.context_used);
+        round.summary.stats.eval_count = frame["usage"]["completion_tokens"]
+            .as_u64()
+            .or(round.summary.stats.eval_count);
+        round.summary.stats.tok_per_s = frame["timings"]["predicted_per_second"]
+            .as_f64()
+            .or(round.summary.stats.tok_per_s);
         Ok(())
     })
     .await
@@ -822,41 +566,30 @@ async fn read_round(
 
 async fn read_frames(
     reader: impl AsyncBufRead + Unpin,
-    sse: bool,
     mut frame: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let mut lines = reader.lines();
     let mut event = String::new();
     let mut finished = false;
     while let Some(line) = lines.next_line().await? {
-        if sse {
-            if let Some(data) = line.strip_prefix("data:") {
-                if !event.is_empty() {
-                    event.push('\n');
-                }
-                event.push_str(data.strip_prefix(' ').unwrap_or(data));
+        if let Some(data) = line.strip_prefix("data:") {
+            if !event.is_empty() {
+                event.push('\n');
             }
-            if !line.is_empty() || event.is_empty() {
-                continue;
-            }
-            if event.trim() == "[DONE]" {
-                return Ok(());
-            }
-        } else {
-            if line.trim().is_empty() {
-                continue;
-            }
-            event = line;
+            event.push_str(data.strip_prefix(' ').unwrap_or(data));
+        }
+        if !line.is_empty() || event.is_empty() {
+            continue;
+        }
+        if event.trim() == "[DONE]" {
+            return Ok(());
         }
         let value = parse_frame(&event)?;
         event.clear();
-        finished |= value["done"] == true || value["choices"][0]["finish_reason"].is_string();
+        finished |= value["choices"][0]["finish_reason"].is_string();
         frame(value)?;
-        if finished && !sse {
-            return Ok(());
-        }
     }
-    if sse && !event.is_empty() {
+    if !event.is_empty() {
         if event.trim() == "[DONE]" {
             return Ok(());
         }
@@ -877,21 +610,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn parses_ollama_ndjson_and_provider_sse() {
+    async fn parses_sse_and_rejects_incomplete_stream() {
         let mut frames = Vec::new();
-        let ndjson = "{\"message\":{\"content\":\"Привет\"}}\r\n{\"done\":true}\n";
-        read_frames(ndjson.as_bytes(), false, |value| {
-            frames.push(value);
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0]["message"]["content"], "Привет");
-
-        frames.clear();
         let sse = ": ping\r\n\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"Да\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n";
-        read_frames(sse.as_bytes(), true, |value| {
+        read_frames(sse.as_bytes(), |value| {
             frames.push(value);
             Ok(())
         })
@@ -900,9 +622,12 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["choices"][0]["delta"]["content"], "Да");
         assert!(
-            read_frames(b"{\"done\":false}\n".as_slice(), false, |_| Ok(()))
-                .await
-                .is_err()
+            read_frames(
+                b"data: {\"choices\":[{\"delta\":{}}]}\n\n".as_slice(),
+                |_| Ok(())
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -918,24 +643,6 @@ mod tests {
     }
 
     #[test]
-    fn screen_requires_loopback_and_local_model_metadata() {
-        assert!(local_screen_url(
-            &Url::parse("http://127.0.0.1:11434/api/chat").unwrap()
-        ));
-        assert!(local_screen_url(
-            &Url::parse("http://[::1]:11434/api/chat").unwrap()
-        ));
-        assert!(!local_screen_url(
-            &Url::parse("http://127.0.0.1.example.test/api/chat").unwrap()
-        ));
-        assert!(!local_screen_url(
-            &Url::parse("http://192.168.1.2:11434/api/chat").unwrap()
-        ));
-        assert!(remotely_hosted(&json!({"remote_host":"example.test"})));
-        assert!(!remotely_hosted(&json!({"remote_model":""})));
-    }
-
-    #[test]
     fn rebuilds_fragmented_tool_calls_and_preserves_their_ids() {
         let mut round = Round::default();
         round.accept_calls(&json!({
@@ -943,18 +650,18 @@ mod tests {
                 {"index": 1, "id": "b", "function": {"name": "find_", "arguments": "{\"query\":"}},
                 {"index": 0, "id": "a", "function": {"name": "system_audio", "arguments": "{\"action\":\"get\"}"}}
             ]
-        }), true).unwrap();
+        })).unwrap();
         round.accept_calls(&json!({
             "tool_calls": [{"index": 1, "function": {"name": "files", "arguments": "\"test.pdf\"}"}}]
-        }), true).unwrap();
+        })).unwrap();
 
-        let history = round.assistant_message(true).unwrap();
+        let history = round.assistant_message().unwrap();
         assert_eq!(history["tool_calls"][0]["id"], "a");
         assert_eq!(history["tool_calls"][1]["function"]["name"], "find_files");
         let args: Value = serde_json::from_str(&round.calls[&1].arguments).unwrap();
         assert_eq!(args["query"], "test.pdf");
         assert_eq!(
-            round.calls[&1].tool_message(json!({"ok": true}), true)["tool_call_id"],
+            round.calls[&1].tool_message(json!({"ok": true}))["tool_call_id"],
             "b"
         );
     }
