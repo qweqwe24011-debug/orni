@@ -9,177 +9,24 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use gio::{
-    AppInfo, AppLaunchContext, Cancellable, NetworkAddress, SocketClient, TlsCertificate,
-    TlsCertificateFlags, TlsClientConnection, prelude::*,
+    Cancellable, NetworkAddress, SocketClient, TlsCertificate, TlsCertificateFlags,
+    TlsClientConnection, prelude::*,
 };
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{process::Command, time::timeout};
+use tokio::time::timeout;
 
-use super::{ToolResult, bounded_output, decode, schema};
+use super::{ToolResult, decode, schema};
 
-pub fn schemas() -> [Value; 2] {
-    [
-        schema(
-            "music",
-            "Открыть VK Музыку, Яндекс Музыку, YouTube или YouTube Music в браузере. Status, pause и resume работают с уже выбранным треком в открытом плеере MPRIS. Не ищет и не загружает треки.",
-            json!({"action":{"type":"string","enum":["open","status","pause","resume"]},
-                "service":{"type":"string","enum":["vk","yandex","youtube","youtube_music"]},
-                "player":{"type":"string","description":"Точный ID открытого плеера из ответа status"}}),
-            &["action"],
-        ),
-        schema(
-            "tv",
-            "Управлять зарегистрированным Chromecast «Мансарда»: статус, громкость, выключение/включение звука, пауза или продолжение текущей трансляции. Не запускает новую трансляцию.",
-            json!({"action":{"type":"string","enum":["status","volume","mute","unmute","pause","resume"]},
+pub fn schemas() -> [Value; 1] {
+    [schema(
+        "tv",
+        "Управлять зарегистрированным Chromecast «Мансарда»: статус, громкость, выключение/включение звука, пауза или продолжение текущей трансляции. Не запускает новую трансляцию.",
+        json!({"action":{"type":"string","enum":["status","volume","mute","unmute","pause","resume"]},
                 "percent":{"type":"integer","minimum":0,"maximum":100}}),
-            &["action"],
-        ),
-    ]
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum MusicAction {
-    Open,
-    Status,
-    Pause,
-    Resume,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Service {
-    Vk,
-    Yandex,
-    Youtube,
-    YoutubeMusic,
-}
-
-impl Service {
-    fn page(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::Vk => ("VK Музыка", "https://vk.com/music"),
-            Self::Yandex => ("Яндекс Музыка", "https://music.yandex.ru/"),
-            Self::Youtube => ("YouTube", "https://www.youtube.com/"),
-            Self::YoutubeMusic => ("YouTube Music", "https://music.youtube.com/"),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Music {
-    action: MusicAction,
-    service: Option<Service>,
-    player: Option<String>,
-}
-
-pub async fn music(raw: &str) -> ToolResult {
-    let args: Music = decode(raw)?;
-    if matches!(args.action, MusicAction::Open) {
-        let (name, url) = args.service.context("Выберите музыкальный сервис")?.page();
-        tokio::task::spawn_blocking(move || {
-            AppInfo::launch_default_for_uri(url, None::<&AppLaunchContext>)
-        })
-        .await?
-        .context("Не удалось открыть браузер")?;
-        return Ok((
-            format!("Открытие «{name}» передано браузеру"),
-            json!({"service":name}),
-        ));
-    }
-    let players = player_list().await?;
-    if matches!(args.action, MusicAction::Status) && args.player.is_none() {
-        let mut data = Vec::new();
-        for player in players.into_iter().take(8) {
-            if let Ok(status) = player_command(&player, "status").await {
-                data.push(json!({"id":player,"status":status}));
-            }
-        }
-        return Ok((
-            format!("Доступно открытых плееров: {}", data.len()),
-            json!({"players":data}),
-        ));
-    }
-    let chosen = if let Some(id) = args.player.as_deref() {
-        players
-            .iter()
-            .find(|player| player.as_str() == id)
-            .context("Открытый плеер с таким ID не найден")?
-    } else {
-        ensure!(
-            players.len() == 1,
-            "Проверьте статус и укажите ID нужного открытого плеера"
-        );
-        &players[0]
-    };
-    let current = player_command(chosen, "status").await?;
-    let expected = match args.action {
-        MusicAction::Pause => Some(("pause", "Paused")),
-        MusicAction::Resume => Some(("play", "Playing")),
-        MusicAction::Status => None,
-        MusicAction::Open => unreachable!(),
-    };
-    let status = if let Some((command, expected)) = expected {
-        if current != expected {
-            ensure!(
-                matches!(current.as_str(), "Paused" | "Playing"),
-                "Сначала выберите трек в плеере"
-            );
-            player_command(chosen, command).await?;
-        }
-        let result = player_command(chosen, "status").await?;
-        ensure!(
-            result == expected,
-            "Плеер ещё не подтвердил состояние: {result}"
-        );
-        result
-    } else {
-        current
-    };
-    let label = match status.as_str() {
-        "Playing" => "Воспроизведение",
-        "Paused" => "Пауза",
-        _ => "Воспроизведение остановлено",
-    };
-    Ok((label.into(), json!({"player":chosen,"status":status})))
-}
-
-async fn player_list() -> Result<Vec<String>> {
-    let mut command = Command::new("playerctl");
-    command.arg("--list-all").kill_on_drop(true);
-    let bytes = match timeout(Duration::from_secs(2), command.output())
-        .await
-        .context("playerctl не ответил")?
-    {
-        Ok(output) if output.status.success() => output.stdout,
-        Ok(output) if String::from_utf8_lossy(&output.stderr).contains("No players found") => {
-            return Ok(Vec::new());
-        }
-        _ => bail!("Не удалось запустить playerctl"),
-    };
-    Ok(String::from_utf8_lossy(&bytes)
-        .lines()
-        .map(str::trim)
-        .filter(|name| {
-            !name.is_empty()
-                && name.len() <= 160
-                && !name.starts_with('-')
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
-        })
-        .map(str::to_owned)
-        .collect())
-}
-
-async fn player_command(player: &str, operation: &str) -> Result<String> {
-    let mut command = Command::new("playerctl");
-    command.args(["--player", player, operation]);
-    let result = bounded_output(command, Duration::from_secs(2), 1024).await?;
-    Ok(String::from_utf8_lossy(&result).trim().to_owned())
+        &["action"],
+    )]
 }
 
 const HOST: &str = "192.168.1.126";

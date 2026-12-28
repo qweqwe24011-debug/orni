@@ -8,6 +8,7 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    accounts::{Pending, Provider, Registration},
     audio::{self, Devices, WakePhase},
     desktop::ActionReport,
     local,
@@ -35,6 +36,9 @@ enum Event {
     ScreenClosed(Arc<ScreenAccess>),
     Reminders(Vec<String>),
     TvPaired(anyhow::Result<()>),
+    AccountDone(anyhow::Result<()>),
+    VkReady(anyhow::Result<Pending>),
+    MusicResult(String),
 }
 
 #[derive(Clone)]
@@ -78,6 +82,7 @@ pub struct App {
     screen_access: Option<Arc<ScreenAccess>>,
     draft: Option<Settings>,
     settings_page: settings::Page,
+    connections: settings::Connections,
     local_models: Vec<String>,
     api_models: Vec<String>,
     inputs: Devices,
@@ -126,6 +131,7 @@ impl App {
             screen_access: None,
             draft: None,
             settings_page: settings::Page::Model,
+            connections: settings::Connections::default(),
             local_models: Vec::new(),
             api_models: Vec::new(),
             inputs: Vec::new(),
@@ -193,6 +199,59 @@ impl App {
         });
     }
 
+    fn connect_account(&mut self, provider: Provider, registration: Registration) {
+        self.notice.clear();
+        let stop = CancellationToken::new();
+        self.connections.running = Some(stop.clone());
+        let accounts = self.client.tools.accounts.clone();
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            if provider == Provider::Vk {
+                let result = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => Err(anyhow::anyhow!("Привязка отменена")),
+                    result = accounts.begin_vk(registration) => result,
+                };
+                events.send(Event::VkReady(result));
+            } else {
+                events.send(Event::AccountDone(
+                    accounts.connect(provider, registration, stop).await,
+                ));
+            }
+        });
+    }
+
+    fn finish_vk(&mut self, pending: Pending, callback: String) {
+        let stop = CancellationToken::new();
+        self.connections.running = Some(stop.clone());
+        let accounts = self.client.tools.accounts.clone();
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = stop.cancelled() => Err(anyhow::anyhow!("Привязка отменена")),
+                result = accounts.finish_vk(pending, &callback) => result,
+            };
+            events.send(Event::AccountDone(result));
+        });
+    }
+
+    fn refresh_accounts(&mut self) {
+        if let Err(error) = self.connections.refresh(&self.client.tools.accounts) {
+            self.notice(error);
+        }
+    }
+
+    fn music_control(&self, action: &'static str, track: String) {
+        let tools = self.client.tools.clone();
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            let args = serde_json::json!({"action":action,"track":track}).to_string();
+            let outcome = tools.execute("music", &args, None, true).await;
+            events.send(Event::MusicResult(outcome.report.detail));
+        });
+    }
+
     fn open_chat(&mut self, chat: Chat) {
         self.chat = chat;
         self.composer.clear();
@@ -247,6 +306,7 @@ impl App {
                 detail: "Запрос остановлен, результат действия неизвестен".into(),
                 ok: false,
                 files: Vec::new(),
+                links: Vec::new(),
             });
         }
         let speak = matches!(&result, Ok(Some(_))) && self.store.settings.tts_enabled;
@@ -451,11 +511,34 @@ impl App {
                 }
                 Event::Wake(..) | Event::WakePhase(..) => {}
                 Event::AudioError(error) => self.notice = error,
+                Event::MusicResult(result) => self.notice = result,
                 Event::Reminders(due) => self.notice = format!("Напоминания: {}", due.join(" · ")),
                 Event::TvPaired(result) => {
                     self.tv_pairing = false;
                     match result {
                         Ok(()) => self.notice = "Chromecast «Мансарда» привязан".into(),
+                        Err(error) => self.notice(error),
+                    }
+                }
+                Event::AccountDone(result) => {
+                    self.connections.running = None;
+                    match result {
+                        Ok(()) => {
+                            self.notice = "Аккаунт подключён".into();
+                            self.refresh_accounts();
+                        }
+                        Err(error) => self.notice(error),
+                    }
+                }
+                Event::VkReady(result) => {
+                    self.connections.running = None;
+                    match result {
+                        Ok(pending) => {
+                            self.connections.vk = Some(pending);
+                            self.notice =
+                                "Завершите вход и вставьте адрес возврата только в поле VK ID"
+                                    .into();
+                        }
                         Err(error) => self.notice(error),
                     }
                 }

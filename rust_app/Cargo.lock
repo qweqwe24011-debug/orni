@@ -2088,6 +2088,7 @@ dependencies = [
  "prost",
  "quick-xml",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

@@ -554,6 +554,11 @@ fn assistant_message(
                                 },
                             );
                         }
+                        for link in &action.links {
+                            if let Some(url) = link.safe_url() {
+                                ui.hyperlink_to(&link.title, url);
+                            }
+                        }
                     });
                 }
                 if text.is_empty() && streaming {

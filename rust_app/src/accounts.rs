@@ -1,0 +1,943 @@
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::TryStreamExt;
+use gio::{AppInfo, AppLaunchContext};
+use reqwest::{RequestBuilder, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    desktop::{decode, schema},
+    storage::{read_json, write_json},
+};
+
+const LOOPBACK: &str = "http://127.0.0.1:8766/oauth/callback";
+const VK_REDIRECT: &str = "http://localhost";
+const SESSION_TIME: Duration = Duration::from_secs(180);
+const RESPONSE_LIMIT: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Google,
+    Github,
+    Yandex,
+    Vk,
+}
+
+impl Provider {
+    pub const ALL: [Self; 4] = [Self::Google, Self::Github, Self::Yandex, Self::Vk];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Google => "Google / YouTube",
+            Self::Github => "GitHub",
+            Self::Yandex => "Яндекс ID",
+            Self::Vk => "VK ID",
+        }
+    }
+
+    pub fn developer_url(self) -> &'static str {
+        match self {
+            Self::Google => "https://console.cloud.google.com/apis/credentials",
+            Self::Github => "https://github.com/settings/developers",
+            Self::Yandex => "https://oauth.yandex.ru/client/new/",
+            Self::Vk => "https://id.vk.ru/business/go",
+        }
+    }
+
+    pub fn redirect(self) -> &'static str {
+        if self == Self::Vk {
+            VK_REDIRECT
+        } else {
+            LOOPBACK
+        }
+    }
+
+    pub fn needs_secret(self) -> bool {
+        matches!(self, Self::Google | Self::Github)
+    }
+
+    fn authorize_url(self) -> &'static str {
+        match self {
+            Self::Google => "https://accounts.google.com/o/oauth2/v2/auth",
+            Self::Github => "https://github.com/login/oauth/authorize",
+            Self::Yandex => "https://oauth.yandex.ru/authorize",
+            Self::Vk => "https://id.vk.ru/authorize",
+        }
+    }
+
+    fn token_url(self) -> &'static str {
+        match self {
+            Self::Google => "https://oauth2.googleapis.com/token",
+            Self::Github => "https://github.com/login/oauth/access_token",
+            Self::Yandex => "https://oauth.yandex.ru/token",
+            Self::Vk => "https://id.vk.ru/oauth2/auth",
+        }
+    }
+
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Google => "openid profile https://www.googleapis.com/auth/youtube.readonly",
+            Self::Github => "read:user",
+            Self::Yandex => "login:info",
+            Self::Vk => "vkid.personal_info",
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Registration {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Linked {
+    registration: Registration,
+    display_name: String,
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: Option<u64>,
+    device_id: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Vault {
+    youtube_key: String,
+    accounts: BTreeMap<Provider, Linked>,
+}
+
+#[derive(Clone)]
+pub struct Accounts {
+    file: PathBuf,
+    gate: Arc<Mutex<()>>,
+    http: reqwest::Client,
+    refresh: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub struct Pending {
+    provider: Provider,
+    registration: Registration,
+    verifier: String,
+    state: String,
+    expires_at: u64,
+}
+
+enum Callback {
+    Authorized {
+        code: String,
+        device_id: Option<String>,
+    },
+    Denied,
+}
+
+impl Accounts {
+    pub fn new(config: &Path) -> Result<Self> {
+        Ok(Self {
+            file: config.join("accounts.json"),
+            gate: Default::default(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("Ornit-desktop/0.1")
+                .build()?,
+            refresh: Default::default(),
+        })
+    }
+
+    fn vault(&self) -> Result<Vault> {
+        match fs::symlink_metadata(&self.file) {
+            Ok(metadata) => ensure!(
+                metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
+                "Файл привязок должен быть обычным локальным файлом с правами 600"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vault::default()),
+            Err(_) => bail!("Не удалось открыть локальное хранилище аккаунтов"),
+        }
+        Ok(read_json(&self.file)?.unwrap_or_default())
+    }
+
+    fn update(&self, edit: impl FnOnce(&mut Vault) -> Result<()>) -> Result<()> {
+        let _guard = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Хранилище аккаунтов недоступно"))?;
+        let mut vault = self.vault()?;
+        edit(&mut vault)?;
+        write_json(&self.file, &vault)
+    }
+
+    pub fn labels(&self) -> Result<BTreeMap<Provider, String>> {
+        Ok(self
+            .vault()?
+            .accounts
+            .into_iter()
+            .map(|(provider, linked)| (provider, linked.display_name))
+            .collect())
+    }
+
+    pub fn youtube_key_present(&self) -> Result<bool> {
+        Ok(!self.vault()?.youtube_key.is_empty())
+    }
+
+    pub fn set_youtube_key(&self, key: &str) -> Result<()> {
+        let key = key.trim();
+        ensure!(
+            key.len() <= 256
+                && key
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+            "Проверьте формат ключа YouTube Data API"
+        );
+        self.update(|vault| {
+            vault.youtube_key = key.to_owned();
+            Ok(())
+        })
+    }
+
+    pub fn disconnect(&self, provider: Provider) -> Result<()> {
+        self.update(|vault| {
+            vault.accounts.remove(&provider);
+            Ok(())
+        })
+    }
+
+    pub async fn connect(
+        &self,
+        provider: Provider,
+        registration: Registration,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        ensure!(
+            provider != Provider::Vk,
+            "Для VK ID используйте ручное завершение входа"
+        );
+        let (pending, auth) = prepare(provider, registration)?;
+        let listener = TcpListener::bind(("127.0.0.1", 8766))
+            .await
+            .context("Порт 8766 занят. Освободите его или отмените другой вход")?;
+        open_consent(auth).await?;
+        let callback = tokio::select! {
+            biased;
+            _ = stop.cancelled() => bail!("Привязка отменена"),
+            result = timeout(SESSION_TIME, wait_callback(&listener, &pending)) =>
+                result.context("Время ожидания входа истекло")??,
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => bail!("Привязка отменена"),
+            result = self.complete(pending, callback) => result,
+        }
+    }
+
+    pub async fn begin_vk(&self, registration: Registration) -> Result<Pending> {
+        // The VK ID web application accepts a loopback callback on port 80, not 8766.
+        // Do not send the temporary code to a local service that is already listening.
+        for address in ["127.0.0.1:80", "[::1]:80"] {
+            if timeout(Duration::from_millis(250), TcpStream::connect(address))
+                .await
+                .is_ok_and(|result| result.is_ok())
+            {
+                bail!("Порт localhost:80 занят. Не начинайте ручную привязку VK, пока порт занят");
+            }
+        }
+        let (pending, url) = prepare(Provider::Vk, registration)?;
+        open_consent(url).await?;
+        Ok(pending)
+    }
+
+    pub async fn finish_vk(&self, pending: Pending, callback: &str) -> Result<()> {
+        ensure!(
+            pending.provider == Provider::Vk && pending.expires_at > unix_now(),
+            "Время входа истекло. Начните вход в VK заново"
+        );
+        let url = Url::parse(callback.trim())
+            .map_err(|_| anyhow::anyhow!("Вставьте адрес из адресной строки браузера"))?;
+        let response = parse_callback(&url, &pending)?;
+        self.complete(pending, response).await
+    }
+
+    async fn complete(&self, pending: Pending, callback: Callback) -> Result<()> {
+        let Callback::Authorized { code, device_id } = callback else {
+            bail!("Пользователь или сервис отменил вход");
+        };
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("client_id", pending.registration.client_id.as_str()),
+            ("code", code.as_str()),
+            ("redirect_uri", pending.provider.redirect()),
+            ("code_verifier", pending.verifier.as_str()),
+        ];
+        if !pending.registration.client_secret.is_empty() && pending.provider != Provider::Vk {
+            form.push(("client_secret", &pending.registration.client_secret));
+        }
+        if pending.provider == Provider::Vk {
+            form.push((
+                "device_id",
+                device_id
+                    .as_deref()
+                    .context("VK не вернул идентификатор устройства")?,
+            ));
+            form.push(("state", &pending.state));
+        }
+        let response: TokenResponse = self
+            .request(self.http.post(pending.provider.token_url()).form(&form))
+            .await
+            .context("Провайдер не разрешил обмен кода. Проверьте Client ID, секрет и callback")?;
+        if pending.provider == Provider::Vk && response.state.as_deref() != Some(&pending.state) {
+            bail!("VK не подтвердил состояние запроса");
+        }
+        let access_token = response
+            .access_token
+            .filter(|value| !value.is_empty())
+            .context("Провайдер не выдал токен")?;
+        let display_name = self
+            .profile(
+                pending.provider,
+                &pending.registration.client_id,
+                &access_token,
+            )
+            .await?;
+        self.update(|vault| {
+            vault.accounts.insert(
+                pending.provider,
+                Linked {
+                    registration: pending.registration,
+                    display_name,
+                    access_token,
+                    refresh_token: response.refresh_token,
+                    expires_at: response
+                        .expires_in
+                        .map(|seconds| unix_now().saturating_add(seconds)),
+                    device_id,
+                },
+            );
+            Ok(())
+        })
+    }
+
+    async fn profile(&self, provider: Provider, client_id: &str, token: &str) -> Result<String> {
+        let request = match provider {
+            Provider::Google => self
+                .http
+                .get("https://openidconnect.googleapis.com/v1/userinfo")
+                .bearer_auth(token),
+            Provider::Github => github_api(&self.http, "user").bearer_auth(token),
+            Provider::Yandex => self
+                .http
+                .get("https://login.yandex.ru/info")
+                .header("Authorization", format!("OAuth {token}")),
+            Provider::Vk => self
+                .http
+                .post("https://id.vk.ru/oauth2/user_info")
+                .form(&[("client_id", client_id), ("access_token", token)]),
+        };
+        let result: Value = self.request(request).await?;
+        ensure!(
+            result.get("error").is_none(),
+            "Сервис не подтвердил привязку аккаунта"
+        );
+        let name = match provider {
+            Provider::Google => result["name"]
+                .as_str()
+                .or_else(|| result["given_name"].as_str()),
+            Provider::Github => result["login"].as_str(),
+            Provider::Yandex => result["display_name"]
+                .as_str()
+                .or_else(|| result["login"].as_str()),
+            Provider::Vk => result["user"]["first_name"].as_str(),
+        };
+        Ok(short(name.unwrap_or("Аккаунт подтверждён"), 100))
+    }
+
+    async fn token(&self, provider: Provider) -> Result<String> {
+        let _guard = self.refresh.lock().await;
+        let linked =
+            self.vault()?.accounts.remove(&provider).with_context(|| {
+                format!("Подключите {} в Настройки → Подключения", provider.name())
+            })?;
+        if linked
+            .expires_at
+            .is_none_or(|expires| expires > unix_now() + 30)
+        {
+            return Ok(linked.access_token);
+        }
+        let refresh_token = linked
+            .refresh_token
+            .as_deref()
+            .context("Срок входа истёк. Подключите аккаунт заново")?;
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", linked.registration.client_id.as_str()),
+        ];
+        if !linked.registration.client_secret.is_empty() && provider != Provider::Vk {
+            form.push(("client_secret", &linked.registration.client_secret));
+        }
+        let state = random();
+        if provider == Provider::Vk {
+            form.push((
+                "device_id",
+                linked
+                    .device_id
+                    .as_deref()
+                    .context("Отсутствует идентификатор устройства VK")?,
+            ));
+            form.push(("state", &state));
+        }
+        let reply: TokenResponse = self
+            .request(self.http.post(provider.token_url()).form(&form))
+            .await
+            .context("Не удалось продлить вход. Подключите аккаунт заново")?;
+        if provider == Provider::Vk && reply.state.as_deref() != Some(&state) {
+            bail!("VK не подтвердил состояние запроса");
+        }
+        let token = reply
+            .access_token
+            .filter(|value| !value.is_empty())
+            .context("Срок входа истёк. Подключите аккаунт заново")?;
+        self.update(|vault| {
+            let current = vault
+                .accounts
+                .get_mut(&provider)
+                .filter(|value| value.access_token == linked.access_token)
+                .context("Привязка аккаунта уже изменилась")?;
+            current.access_token = token.clone();
+            if let Some(refresh) = reply.refresh_token {
+                current.refresh_token = Some(refresh);
+            }
+            current.expires_at = reply
+                .expires_in
+                .map(|seconds| unix_now().saturating_add(seconds));
+            Ok(())
+        })?;
+        Ok(token)
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+        let response = request
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Сервис не ответил"))?;
+        ensure!(
+            response.status().is_success(),
+            "Сервис ответил HTTP {}",
+            response.status().as_u16()
+        );
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(part) = stream
+            .try_next()
+            .await
+            .map_err(|_| anyhow::anyhow!("Не удалось прочитать ответ сервиса"))?
+        {
+            ensure!(
+                bytes.len().saturating_add(part.len()) <= RESPONSE_LIMIT,
+                "Ответ сервиса слишком большой"
+            );
+            bytes.extend(part);
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("Сервис вернул некорректный ответ"))
+    }
+
+    pub async fn execute(&self, name: &str, args: &str, local: bool) -> Result<(String, Value)> {
+        match name {
+            "youtube_search" => self.youtube(args).await,
+            "account_status" if local => {
+                let args: AccountQuery = decode(args)?;
+                if let Some(provider) = args.provider {
+                    let vault = self.vault()?;
+                    let linked = vault
+                        .accounts
+                        .get(&provider)
+                        .with_context(|| format!("{} не подключён", provider.name()))?;
+                    let token = self.token(provider).await?;
+                    let name = self
+                        .profile(provider, &linked.registration.client_id, &token)
+                        .await?;
+                    return Ok((
+                        format!("{}: профиль подтверждён", provider.name()),
+                        json!({"provider":provider.name(),"display_name":name}),
+                    ));
+                }
+                let labels = self.labels()?;
+                Ok((
+                    format!("Подключено аккаунтов: {}", labels.len()),
+                    json!({"providers":labels.keys().map(|provider| provider.name()).collect::<Vec<_>>()}),
+                ))
+            }
+            "github_read" if local => self.github(args).await,
+            _ => bail!("Для работы с аккаунтами выберите локальную модель"),
+        }
+    }
+
+    async fn youtube(&self, args: &str) -> Result<(String, Value)> {
+        let args: VideoQuery = decode(args)?;
+        let query = args.query.trim();
+        ensure!(
+            !query.is_empty() && query.chars().count() <= 180,
+            "Введите поисковый запрос до 180 символов"
+        );
+        let limit = args.limit.unwrap_or(5).clamp(1, 10).to_string();
+        let request = self
+            .http
+            .get("https://youtube.googleapis.com/youtube/v3/search")
+            .query(&[
+                ("part", "snippet"),
+                ("type", "video"),
+                ("q", query),
+                ("maxResults", &limit),
+            ]);
+        let vault = self.vault()?;
+        let request = if vault.youtube_key.is_empty() {
+            ensure!(
+                vault.accounts.contains_key(&Provider::Google),
+                "Подключите Google или укажите ключ YouTube Data API в Настройки → Подключения"
+            );
+            request.bearer_auth(self.token(Provider::Google).await?)
+        } else {
+            request.query(&[("key", vault.youtube_key)])
+        };
+        let result: Value = self.request(request).await?;
+        let videos = video_links(&result);
+        Ok((
+            format!("YouTube: найдено видео — {}", videos.len()),
+            json!({"videos":videos,"links":videos}),
+        ))
+    }
+
+    async fn github(&self, args: &str) -> Result<(String, Value)> {
+        let args: GithubQuery = decode(args)?;
+        let token = self.token(Provider::Github).await?;
+        let rows: Vec<Value> = match args.action {
+            GithubAction::Repositories => {
+                self.request(
+                    github_api(&self.http, "user/repos")
+                        .bearer_auth(&token)
+                        .query(&[
+                            ("visibility", "public"),
+                            ("affiliation", "owner"),
+                            ("sort", "updated"),
+                            ("per_page", "10"),
+                        ]),
+                )
+                .await?
+            }
+            GithubAction::Issues => {
+                let repo = args
+                    .repository
+                    .context("Укажите репозиторий в формате владелец/имя")?;
+                ensure!(
+                    valid_repo(&repo),
+                    "Укажите репозиторий в формате владелец/имя"
+                );
+                let entry: Value = self
+                    .request(github_api(&self.http, &format!("repos/{repo}")).bearer_auth(&token))
+                    .await?;
+                ensure!(
+                    entry["private"] == false,
+                    "Доступны задачи публичных репозиториев"
+                );
+                self.request(
+                    github_api(&self.http, &format!("repos/{repo}/issues"))
+                        .bearer_auth(&token)
+                        .query(&[("state", "open"), ("per_page", "15")]),
+                )
+                .await?
+            }
+        };
+        let links: Vec<_> = rows
+            .iter()
+            .filter(|row| row.get("pull_request").is_none() && row["private"] != true)
+            .filter_map(|row| {
+                let name = row["title"]
+                    .as_str()
+                    .or_else(|| row["full_name"].as_str())?;
+                let link = Url::parse(row["html_url"].as_str()?).ok()?;
+                (link.scheme() == "https"
+                    && link.host_str() == Some("github.com")
+                    && link.username().is_empty()
+                    && link.password().is_none()
+                    && link.query().is_none())
+                .then(|| json!({"title":short(name,140),"url":link.as_str()}))
+            })
+            .take(10)
+            .collect();
+        Ok((
+            format!("GitHub: найдено записей — {}", links.len()),
+            json!({"links":links}),
+        ))
+    }
+}
+
+pub fn schemas() -> [Value; 3] {
+    [
+        schema(
+            "youtube_search",
+            "Найти публичные видео на YouTube через YouTube Data API. Возвращает названия и ссылки на видео, без скачивания.",
+            json!({"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10}}),
+            &["query"],
+        ),
+        schema(
+            "account_status",
+            "Проверить, какие аккаунты подключены. Укажи provider, если пользователь просит подтвердить профиль конкретного сервиса.",
+            json!({"provider":{"type":"string","enum":["google","github","yandex","vk"]}}),
+            &[],
+        ),
+        schema(
+            "github_read",
+            "Работать с подключённым GitHub в режиме чтения: список своих публичных репозиториев или задачи публичного репозитория. Содержимое задач не считывается.",
+            json!({"action":{"type":"string","enum":["repositories","issues"]},"repository":{"type":"string","description":"владелец/имя для issues"}}),
+            &["action"],
+        ),
+    ]
+}
+
+fn prepare(provider: Provider, mut registration: Registration) -> Result<(Pending, Url)> {
+    registration.client_id = registration.client_id.trim().to_owned();
+    registration.client_secret = registration.client_secret.trim().to_owned();
+    ensure!(
+        (1..=512).contains(&registration.client_id.len())
+            && registration
+                .client_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "Проверьте Client ID"
+    );
+    ensure!(
+        !provider.needs_secret() || !registration.client_secret.is_empty(),
+        "Укажите Client Secret из кабинета разработчика"
+    );
+    ensure!(
+        registration.client_secret.len() <= 512
+            && !registration.client_secret.chars().any(char::is_control),
+        "Проверьте Client Secret"
+    );
+    let pending = Pending {
+        provider,
+        registration,
+        verifier: random(),
+        state: random(),
+        expires_at: unix_now() + SESSION_TIME.as_secs(),
+    };
+    let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        pending.verifier.as_bytes(),
+    ));
+    let mut url = Url::parse(provider.authorize_url())?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &pending.registration.client_id)
+            .append_pair("redirect_uri", provider.redirect())
+            .append_pair("scope", provider.scope())
+            .append_pair("state", &pending.state)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+        if provider == Provider::Google {
+            query
+                .append_pair("access_type", "offline")
+                .append_pair("prompt", "consent");
+        }
+    }
+    Ok((pending, url))
+}
+
+fn random() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+async fn open_consent(url: Url) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        AppInfo::launch_default_for_uri(url.as_str(), None::<&AppLaunchContext>)
+    })
+    .await?
+    .map_err(|_| anyhow::anyhow!("Не удалось открыть страницу входа в браузере"))
+}
+
+fn parse_callback(url: &Url, pending: &Pending) -> Result<Callback> {
+    let expected = Url::parse(pending.provider.redirect())?;
+    ensure!(
+        url.scheme() == expected.scheme()
+            && url.host_str() == expected.host_str()
+            && url.port_or_known_default() == expected.port_or_known_default()
+            && url.path() == expected.path()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "Это не адрес возврата выбранного сервиса"
+    );
+    let mut values = BTreeMap::new();
+    for (key, value) in url
+        .query_pairs()
+        .filter(|(key, _)| matches!(key.as_ref(), "state" | "code" | "error" | "device_id"))
+    {
+        ensure!(
+            value.len() <= 4096
+                && values
+                    .insert(key.into_owned(), value.into_owned())
+                    .is_none(),
+            "Провайдер вернул неверные параметры входа"
+        );
+    }
+    ensure!(
+        values.get("state") == Some(&pending.state),
+        "Этот ответ не относится к текущему входу"
+    );
+    if values.contains_key("error") {
+        return Ok(Callback::Denied);
+    }
+    let code = values
+        .remove("code")
+        .filter(|code| !code.is_empty())
+        .context("Провайдер не вернул код входа")?;
+    Ok(Callback::Authorized {
+        code,
+        device_id: values.remove("device_id").filter(|id| !id.is_empty()),
+    })
+}
+
+async fn wait_callback(listener: &TcpListener, pending: &Pending) -> Result<Callback> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let result = timeout(Duration::from_secs(2), read_callback(&mut stream, pending)).await;
+        if let Ok(Ok(callback)) = result {
+            let _ = timeout(Duration::from_secs(1), reply(&mut stream, true)).await;
+            return Ok(callback);
+        }
+        let _ = timeout(Duration::from_secs(1), reply(&mut stream, false)).await;
+    }
+}
+
+async fn read_callback(stream: &mut TcpStream, pending: &Pending) -> Result<Callback> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 2048];
+    while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        let n = stream.read(&mut buffer).await?;
+        ensure!(
+            n > 0 && bytes.len() + n <= 16_384,
+            "Неверный ответ браузера"
+        );
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    let header = std::str::from_utf8(&bytes)?;
+    ensure!(
+        header
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("Host: 127.0.0.1:8766")),
+        "Неверный адрес локального запроса"
+    );
+    let path = header
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("GET "))
+        .and_then(|line| line.split_once(' '))
+        .map(|(path, _)| path)
+        .filter(|path| path.starts_with("/oauth/callback?"))
+        .context("Неверный callback")?;
+    parse_callback(
+        &Url::parse(&format!("http://127.0.0.1:8766{path}"))?,
+        pending,
+    )
+}
+
+async fn reply(stream: &mut TcpStream, accepted: bool) -> Result<()> {
+    let (status, body) = if accepted {
+        (
+            "200 OK",
+            "Ответ получен. Вернитесь в Орнит, чтобы увидеть результат.",
+        )
+    } else {
+        (
+            "400 Bad Request",
+            "Этот ответ не принят. Проверьте окно Орнита.",
+        )
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
+        Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    Ok(())
+}
+
+fn short(s: &str, limit: usize) -> String {
+    s.chars()
+        .filter(|ch| !ch.is_control())
+        .take(limit)
+        .collect()
+}
+
+fn video_links(result: &Value) -> Vec<Value> {
+    result["items"].as_array().into_iter().flatten().filter_map(|item| {
+        let id = item["id"]["videoId"].as_str()?;
+        if id.len() != 11 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)) {
+            return None;
+        }
+        let title = short(item["snippet"]["title"].as_str()?, 150);
+        let channel = short(item["snippet"]["channelTitle"].as_str().unwrap_or_default(), 100);
+        Some(json!({"title":title,"channel":channel,"url":format!("https://www.youtube.com/watch?v={id}")}))
+    }).take(10).collect()
+}
+
+fn github_api(http: &reqwest::Client, path: &str) -> RequestBuilder {
+    http.get(format!("https://api.github.com/{path}"))
+        .header("X-GitHub-Api-Version", "2022-11-28")
+}
+
+fn valid_repo(repo: &str) -> bool {
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        [owner, name].into_iter().all(|value| {
+            value != "."
+                && value != ".."
+                && !value.is_empty()
+                && value.len() <= 100
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
+    })
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    state: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountQuery {
+    provider: Option<Provider>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VideoQuery {
+    query: String,
+    limit: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GithubAction {
+    Repositories,
+    Issues,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GithubQuery {
+    action: GithubAction,
+    repository: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_callback_checks_state_host_and_duplicate_parameters() {
+        let (pending, url) = prepare(
+            Provider::Vk,
+            Registration {
+                client_id: "123".into(),
+                client_secret: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(url.host_str(), Some("id.vk.ru"));
+        assert!(
+            url.query_pairs()
+                .any(|(key, value)| key == "code_challenge_method" && value == "S256")
+        );
+        let url = Url::parse(&format!(
+            "http://localhost/?code=demo&state={}&device_id=test",
+            pending.state
+        ))
+        .unwrap();
+        let Callback::Authorized { device_id, .. } = parse_callback(&url, &pending).unwrap() else {
+            panic!("expected authorization code");
+        };
+        assert_eq!(device_id.as_deref(), Some("test"));
+        let mut tampered = url.clone();
+        tampered.query_pairs_mut().append_pair("state", "wrong");
+        assert!(parse_callback(&tampered, &pending).is_err());
+        let mut foreign = url;
+        foreign.set_host(Some("example.test")).unwrap();
+        assert!(parse_callback(&foreign, &pending).is_err());
+        let denied = Url::parse(&format!(
+            "http://localhost/?error=access_denied&state={}",
+            pending.state
+        ))
+        .unwrap();
+        assert!(matches!(
+            parse_callback(&denied, &pending).unwrap(),
+            Callback::Denied
+        ));
+    }
+
+    #[test]
+    fn saves_credentials_with_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::new(dir.path()).unwrap();
+        accounts.set_youtube_key("fixture_key").unwrap();
+        assert!(accounts.youtube_key_present().unwrap());
+        assert_eq!(
+            accounts.file.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&accounts.file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(accounts.youtube_key_present().is_err());
+    }
+
+    #[test]
+    fn formats_only_public_links_from_valid_video_ids() {
+        let data = json!({"items":[
+            {"id":{"videoId":"abcDEF_1234"},"snippet":{"title":"test","channelTitle":"test"}},
+            {"id":{"videoId":"?redirect=/"},"snippet":{"title":"bad"}}
+        ]});
+        let links = video_links(&data);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0]["url"],
+            "https://www.youtube.com/watch?v=abcDEF_1234"
+        );
+    }
+}

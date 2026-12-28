@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
+
 use eframe::egui::{
     self, Align, Button, Color32, ComboBox, Context, DragValue, Id, Layout, Modal, ScrollArea,
     Sides, Slider, TextEdit, Ui, vec2,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
+    accounts::{Accounts, Pending, Provider, Registration},
     audio::Devices,
+    desktop::catalog,
     local,
     storage::{MAX_CONTEXT, MIN_CONTEXT, Settings},
 };
@@ -22,6 +27,46 @@ pub(super) enum Page {
     Model,
     Provider,
     Audio,
+    Connections,
+    Tools,
+}
+
+pub(super) struct Connections {
+    provider: Provider,
+    registration: Registration,
+    labels: BTreeMap<Provider, String>,
+    youtube_key: String,
+    youtube_saved: bool,
+    vk_callback: String,
+    pub(super) running: Option<CancellationToken>,
+    pub(super) vk: Option<Pending>,
+    music_track: String,
+    filter: String,
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self {
+            provider: Provider::Google,
+            registration: Registration::default(),
+            labels: BTreeMap::new(),
+            youtube_key: String::new(),
+            youtube_saved: false,
+            vk_callback: String::new(),
+            running: None,
+            vk: None,
+            music_track: String::new(),
+            filter: String::new(),
+        }
+    }
+}
+
+impl Connections {
+    pub(super) fn refresh(&mut self, accounts: &Accounts) -> anyhow::Result<()> {
+        self.labels = accounts.labels()?;
+        self.youtube_saved = accounts.youtube_key_present()?;
+        Ok(())
+    }
 }
 
 enum Action {
@@ -59,20 +104,25 @@ impl App {
                         },
                     )
                     .1;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (page, label) in [
                         (Page::Model, "Модель"),
                         (Page::Provider, "Внешний API"),
                         (Page::Audio, "Звук и голос"),
+                        (Page::Connections, "Подключения"),
+                        (Page::Tools, "Инструменты"),
                     ] {
                         if ui
                             .add(
                                 Button::selectable(self.settings_page == page, label)
-                                    .min_size(vec2(95.0, 33.0)),
+                                    .min_size(vec2(78.0, 33.0)),
                             )
                             .clicked()
                         {
                             self.settings_page = page;
+                            if page == Page::Connections {
+                                self.refresh_accounts();
+                            }
                         }
                     }
                 });
@@ -85,6 +135,8 @@ impl App {
                         Page::Model => self.model_settings(ui, &mut draft),
                         Page::Provider => self.provider_settings(ui, &mut draft),
                         Page::Audio => self.audio_settings(ui, &mut draft),
+                        Page::Connections => self.connections_page(ui),
+                        Page::Tools => self.tools_page(ui),
                     });
                 rule(ui);
                 if !self.notice.is_empty() {
@@ -286,6 +338,146 @@ impl App {
                 self.pair_tv();
             }
         });
+    }
+
+    fn connections_page(&mut self, ui: &mut Ui) {
+        card(SURFACE, 10, 11).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_label(ui, "Аккаунты", "Вход через официальную страницу сервиса. Ключи и токены хранятся только в локальном профиле.");
+            let pending = self.connections.running.is_some() || self.connections.vk.is_some();
+            let previous = self.connections.provider;
+            ui.add_enabled_ui(!pending, |ui| {
+                ComboBox::from_id_salt("account-provider").selected_text(self.connections.provider.name()).show_ui(ui, |ui| {
+                    for provider in Provider::ALL {
+                        ui.selectable_value(&mut self.connections.provider, provider, provider.name());
+                    }
+                });
+            });
+            let provider = self.connections.provider;
+            if previous != provider {
+                self.connections.registration = Registration::default();
+            }
+            if let Some(name) = self.connections.labels.get(&provider) {
+                ui.label(regular(format!("Подключён: {name}"), 12.0, TEXT));
+                if ui.add_enabled(!pending, Button::new("Отвязать на этом ПК")).clicked() {
+                    match self.client.tools.accounts.disconnect(provider) {
+                        Ok(()) => {
+                            self.notice = format!("{}: локальная привязка удалена", provider.name());
+                            self.refresh_accounts();
+                        }
+                        Err(error) => self.notice(error),
+                    }
+                }
+            }
+            if self.connections.vk.is_some() {
+                ui.label(regular("После входа в VK скопируйте адрес возврата localhost из браузера. Страница localhost может не открыться.", 12.0, MUTED));
+                field(ui, &mut self.connections.vk_callback, "Адрес возврата VK ID", true);
+                if ui.add_enabled(!self.connections.vk_callback.trim().is_empty(), Button::new("Завершить привязку")).clicked()
+                    && let Some(pending) = self.connections.vk.take()
+                {
+                    let callback = std::mem::take(&mut self.connections.vk_callback);
+                    self.finish_vk(pending, callback);
+                }
+            } else if self.connections.running.is_none() {
+                ui.hyperlink_to("Кабинет разработчика ↗", provider.developer_url());
+                ui.label(regular(format!("Callback: {}", provider.redirect()), 11.0, MUTED));
+                field(ui, &mut self.connections.registration.client_id, "Client ID", false);
+                if provider != Provider::Vk {
+                    field(ui, &mut self.connections.registration.client_secret,
+                        if provider.needs_secret() { "Client Secret" } else { "Client Secret (если требуется)" }, true);
+                }
+                let ready = !self.connections.registration.client_id.trim().is_empty()
+                    && (!provider.needs_secret() || !self.connections.registration.client_secret.trim().is_empty());
+                if ui.add_enabled(ready, Button::new("Войти в аккаунт")).clicked() {
+                    let registration = std::mem::take(&mut self.connections.registration);
+                    self.connect_account(provider, registration);
+                }
+            }
+            if pending && ui.button("Отменить вход").clicked() {
+                if let Some(stop) = &self.connections.running {
+                    stop.cancel();
+                }
+                self.connections.vk = None;
+                self.connections.vk_callback.clear();
+                self.notice = "Привязка отменена".into();
+            }
+        });
+        card(SURFACE, 10, 11).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_label(ui, "Поиск YouTube", "Использует YouTube Data API v3: подключённый Google или отдельный API-ключ. Результаты со ссылками появляются в чате.");
+            field(ui, &mut self.connections.youtube_key, "Ключ YouTube Data API", true);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!self.connections.youtube_key.trim().is_empty(), Button::new("Сохранить ключ")).clicked() {
+                    let key = std::mem::take(&mut self.connections.youtube_key);
+                    self.save_youtube_key(&key);
+                }
+                if self.connections.youtube_saved && ui.button("Удалить ключ").clicked() {
+                    self.save_youtube_key("");
+                }
+            });
+        });
+        card(SURFACE, 10, 11).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_label(ui, "Встроенная музыка", "Добавьте свои аудиофайлы в папку. Воспроизведение управляется из «Орнита», без браузера.");
+            if ui.button("Папка музыки").clicked()
+                && let Err(error) = self.client.tools.open_music_folder()
+            {
+                self.notice(error);
+            }
+            field(ui, &mut self.connections.music_track, "Название файла", false);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!self.connections.music_track.trim().is_empty(), Button::new("Играть")).clicked() {
+                    self.music_control("play", self.connections.music_track.clone());
+                }
+                for (action, label) in [("pause", "Пауза"), ("resume", "Продолжить"), ("stop", "Стоп")] {
+                    if ui.button(label).clicked() { self.music_control(action, String::new()); }
+                }
+            });
+        });
+    }
+
+    fn save_youtube_key(&mut self, key: &str) {
+        match self.client.tools.accounts.set_youtube_key(key) {
+            Ok(()) => {
+                self.notice = if key.is_empty() {
+                    "Ключ YouTube удалён"
+                } else {
+                    "Ключ YouTube сохранён"
+                }
+                .into();
+                self.refresh_accounts();
+            }
+            Err(error) => self.notice(error),
+        }
+    }
+
+    fn tools_page(&mut self, ui: &mut Ui) {
+        field(ui, &mut self.connections.filter, "Найти инструмент", false);
+        let query = self.connections.filter.trim().to_lowercase();
+        let mut rows: Vec<_> = catalog::registry()
+            .values()
+            .filter(|tool| {
+                query.is_empty()
+                    || [tool.id.as_str(), tool.title, tool.group.label()]
+                        .iter()
+                        .any(|value| value.to_lowercase().contains(&query))
+            })
+            .collect();
+        rows.sort_unstable_by_key(|tool| (tool.group, tool.title));
+        let mut previous = None;
+        for tool in rows {
+            if previous != Some(tool.group) {
+                ui.label(emphasis(tool.group.label(), 14.0));
+                previous = Some(tool.group);
+            }
+            card(SURFACE, 8, 8).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_label(ui, tool.title, tool.description());
+            });
+        }
+        if previous.is_none() {
+            ui.label(regular("Инструменты не найдены", 12.0, MUTED));
+        }
     }
 }
 

@@ -11,11 +11,13 @@ use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use walkdir::WalkDir;
 
-use crate::{screen::ScreenAccess, storage::home};
+use crate::{accounts::Accounts, screen::ScreenAccess, storage::home};
 
 mod automation;
+pub mod catalog;
 mod documents;
 mod media;
+mod player;
 mod system;
 mod windows;
 pub use system::ModelLogs;
@@ -24,16 +26,20 @@ pub use system::ModelLogs;
 pub struct Tools {
     automation: automation::Automation,
     pub model_logs: system::ModelLogs,
+    pub accounts: Accounts,
+    player: player::Player,
     config: PathBuf,
 }
 
 impl Tools {
-    pub fn new(config: &Path) -> Self {
-        Self {
+    pub fn new(config: &Path) -> Result<Self> {
+        Ok(Self {
             automation: automation::Automation::new(config.join("automation.json")),
             model_logs: system::ModelLogs::default(),
+            accounts: Accounts::new(config)?,
+            player: player::Player::default(),
             config: config.to_owned(),
-        }
+        })
     }
 
     pub async fn reminders_due(&self) -> Result<Vec<String>> {
@@ -44,14 +50,25 @@ impl Tools {
         media::pair_tv(&self.config).await
     }
 
+    pub fn open_music_folder(&self) -> Result<()> {
+        player::open_folder()
+    }
+
     pub async fn execute(
         &self,
         name: &str,
         arguments: &str,
         screen: Option<&ScreenAccess>,
+        local: bool,
     ) -> Outcome {
         if name == "scenario" {
             return self.automation.scenario(arguments, self, screen).await;
+        }
+        if matches!(name, "account_status" | "github_read" | "youtube_search") {
+            return Outcome::from_result(
+                title(name),
+                self.accounts.execute(name, arguments, local).await,
+            );
         }
         Outcome::from_result(title(name), self.run(name, arguments, screen).await)
     }
@@ -69,7 +86,7 @@ impl Tools {
             "find_text" => documents::find(args).await,
             "image_ocr" => documents::ocr(args, screen).await,
             "reminder" => self.automation.reminder(args),
-            "music" => media::music(args).await,
+            "music" => self.player.execute(args).await,
             "tv" => media::tv(args, &self.config).await,
             _ => bail!("Такой инструмент недоступен"),
         }
@@ -116,6 +133,26 @@ pub struct ActionReport {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<ResultLink>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ResultLink {
+    pub title: String,
+    pub url: String,
+}
+
+impl ResultLink {
+    pub fn safe_url(&self) -> Option<&str> {
+        let url = reqwest::Url::parse(&self.url).ok()?;
+        (url.scheme() == "https"
+            && matches!(url.host_str(), Some("www.youtube.com" | "github.com"))
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then_some(self.url.as_str())
+    }
 }
 
 pub struct Outcome {
@@ -159,6 +196,7 @@ pub fn schemas() -> Vec<Value> {
     schemas.extend(documents::schemas());
     schemas.extend(automation::schemas());
     schemas.extend(media::schemas());
+    schemas.push(player::schema());
     schemas
 }
 
@@ -179,29 +217,23 @@ pub(crate) fn schema(name: &str, description: &str, properties: Value, required:
 }
 
 pub fn title(name: &str) -> &'static str {
-    match name {
-        "open_app" => "Запуск приложения",
-        "find_files" => "Поиск файлов",
-        "system_audio" => "Системный звук",
-        "list_windows" => "Открытые окна",
-        "focus_window" => "Переключение окна",
-        "layout_window" => "Размещение окна",
-        "system_load" => "Нагрузка ПК",
-        "system_logs" => "Диагностика",
-        "find_text" => "Поиск по содержимому",
-        "image_ocr" => "Распознавание текста",
-        "reminder" => "Напоминание",
-        "scenario" => "Сценарий",
-        "music" => "Музыка",
-        "tv" => "Телевизор «Мансарда»",
-        _ => "Действие",
-    }
+    catalog::registry()
+        .get(name)
+        .map_or("Действие", |tool| tool.title)
 }
 
 impl Outcome {
     pub(crate) fn from_result(title: &'static str, result: Result<(String, Value)>) -> Self {
         let (report, result) = match result {
             Ok((detail, data)) => {
+                let links = data["links"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|link| serde_json::from_value::<ResultLink>(link.clone()).ok())
+                    .filter(|link| link.safe_url().is_some())
+                    .take(10)
+                    .collect();
                 let files = data["files"]
                     .as_array()
                     .into_iter()
@@ -214,6 +246,7 @@ impl Outcome {
                         detail,
                         ok: true,
                         files,
+                        links,
                     },
                     json!({"ok": true, "data": data}),
                 )
@@ -227,6 +260,7 @@ impl Outcome {
                         detail,
                         ok: false,
                         files: Vec::new(),
+                        links: Vec::new(),
                     },
                     result,
                 )
@@ -611,7 +645,13 @@ mod tests {
     async fn invalid_sound_request_is_rejected_before_accessing_pulse() {
         let config = tempfile::tempdir().unwrap();
         let report = Tools::new(config.path())
-            .execute("system_audio", r#"{"action":"set","percent":101}"#, None)
+            .unwrap()
+            .execute(
+                "system_audio",
+                r#"{"action":"set","percent":101}"#,
+                None,
+                true,
+            )
             .await;
         assert!(!report.report.ok);
         assert!(report.report.detail.contains("от 0 до 100"));
