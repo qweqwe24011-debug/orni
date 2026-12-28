@@ -112,7 +112,11 @@ impl ChatSession<'_> {
                 authorize(request, &self.settings.api_key).header("Accept", "text/event-stream");
         } else {
             body["think"] = json!(self.think);
-            body["options"] = json!({"num_ctx": self.settings.num_ctx});
+            let mut options = json!({"num_ctx": self.settings.num_ctx});
+            if self.settings.ollama_batch_size > 0 {
+                options["num_batch"] = json!(self.settings.ollama_batch_size);
+            }
+            body["options"] = options;
         }
         request.json(&body)
     }

@@ -162,6 +162,14 @@ impl App {
                 ui.add(DragValue::new(&mut draft.num_ctx).range(MIN_CONTEXT..=MAX_CONTEXT));
                 ui.checkbox(&mut draft.think, "Размышления в Ollama");
             });
+            ui.horizontal(|ui| {
+                ui.label(regular("Пакет токенов Ollama", 12.0, MUTED));
+                ui.add(DragValue::new(&mut draft.ollama_batch_size).range(0..=u32::MAX))
+                    .on_hover_text(
+                        "Меньший пакет может снизить расход видеопамяти при обработке запроса",
+                    );
+                ui.label(regular("0 — авто", 11.0, MUTED));
+            });
         });
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
