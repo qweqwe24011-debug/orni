@@ -8,7 +8,7 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    audio::{self, Devices},
+    audio::{self, Devices, WakePhase},
     desktop::ActionReport,
     model::{self, Client, Delta, Summary},
     screen::ScreenAccess,
@@ -22,7 +22,9 @@ mod settings;
 enum Event {
     Delta(Delta),
     Answer(anyhow::Result<Option<Summary>>),
+    Recognizing,
     Recorded(anyhow::Result<String>),
+    WakePhase(u64, WakePhase),
     Wake(u64, anyhow::Result<String>),
     AudioError(String),
     LocalModels(anyhow::Result<Vec<String>>),
@@ -68,6 +70,7 @@ pub struct App {
     speaker: Option<JoinHandle<()>>,
     wake: Option<JoinHandle<()>>,
     wake_id: u64,
+    wake_phase: WakePhase,
     wake_failed: bool,
     screen_pending: Option<CancellationToken>,
     screen_access: Option<Arc<ScreenAccess>>,
@@ -117,6 +120,7 @@ impl App {
             speaker: None,
             wake: None,
             wake_id: 0,
+            wake_phase: WakePhase::Waiting,
             wake_failed: false,
             screen_pending: None,
             screen_access: None,
@@ -282,6 +286,23 @@ impl App {
             task.abort();
             self.wake_id = self.wake_id.wrapping_add(1);
         }
+        self.wake_phase = WakePhase::Waiting;
+    }
+
+    fn set_wake_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            self.stop_wake();
+            self.store.settings.wake_enabled = false;
+        }
+        let mut settings = self.store.settings.clone();
+        settings.wake_enabled = enabled;
+        match self.store.save_settings(settings) {
+            Ok(()) => {
+                self.wake_failed = false;
+                self.notice.clear();
+            }
+            Err(error) => self.notice(error),
+        }
     }
 
     fn listen_for_wake(&mut self) {
@@ -299,7 +320,11 @@ impl App {
         let events = self.events.clone();
         let settings = self.store.settings.clone();
         self.wake = Some(self.runtime.spawn(async move {
-            events.send(Event::Wake(id, audio::wait_for_wake(&settings).await));
+            let result = audio::wait_for_wake(&settings, |phase| {
+                events.send(Event::WakePhase(id, phase));
+            })
+            .await;
+            events.send(Event::Wake(id, result));
         }));
     }
 
@@ -319,7 +344,11 @@ impl App {
             let settings = self.store.settings.clone();
             let events = self.events.clone();
             self.runtime.spawn(async move {
-                events.send(Event::Recorded(audio::record(&settings, receiver).await));
+                let result = audio::record(&settings, receiver, || {
+                    events.send(Event::Recognizing);
+                })
+                .await;
+                events.send(Event::Recorded(result));
             });
         }
     }
@@ -390,6 +419,7 @@ impl App {
                     self.actions.push(report);
                 }
                 Event::Answer(result) => self.finish(result),
+                Event::Recognizing => self.stop_recording = None,
                 Event::Recorded(result) => {
                     self.recording = false;
                     self.stop_recording = None;
@@ -399,9 +429,14 @@ impl App {
                         Err(error) => self.notice(error),
                     }
                 }
+                Event::WakePhase(id, phase) if id == self.wake_id => self.wake_phase = phase,
                 Event::Wake(id, result) if id == self.wake_id => {
                     self.wake = None;
+                    self.wake_phase = WakePhase::Waiting;
                     match result {
+                        Ok(text) if text.is_empty() => {
+                            self.notice = "Команда не распознана. Снова скажите «Орнит».".into();
+                        }
                         Ok(text) => self.send(text),
                         Err(error) => {
                             self.wake_failed = true;
@@ -409,7 +444,7 @@ impl App {
                         }
                     }
                 }
-                Event::Wake(..) => {}
+                Event::Wake(..) | Event::WakePhase(..) => {}
                 Event::AudioError(error) => self.notice = error,
                 Event::LocalModels(Ok(models)) => self.local_models = models,
                 Event::ApiModels(Ok(models)) => self.api_models = models,
@@ -528,6 +563,8 @@ impl eframe::App for App {
                 self.stop_screen();
                 if self.generating || self.recording {
                     self.record_or_stop();
+                } else if self.wake.is_some() {
+                    self.set_wake_enabled(false);
                 }
             }
         }

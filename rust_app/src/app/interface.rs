@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    audio::WakePhase,
     desktop::ActionReport,
     storage::{Chat, Role, Stats},
 };
@@ -344,7 +345,7 @@ impl App {
         });
     }
 
-    fn status_row(&self, ui: &mut Ui) {
+    fn status_row(&mut self, ui: &mut Ui) {
         let status = if let Some(action) = self.action_in_progress {
             action
         } else if self.generating {
@@ -358,15 +359,24 @@ impl App {
         } else if self.screen_pending.is_some() {
             "Ожидание разрешения системы"
         } else if self.wake.is_some() {
-            "Скажите «Орнит»"
+            match self.wake_phase {
+                WakePhase::Waiting => "Скажите «Орнит»",
+                WakePhase::Checking => "Проверка ключевого слова",
+                WakePhase::Activated => "«Орнит» услышал вас",
+                WakePhase::Question => "Говорите команду",
+                WakePhase::Recognizing => "Распознавание команды",
+            }
+        } else if self.store.settings.wake_enabled && self.wake_failed {
+            "Прослушивание остановлено"
         } else {
             "Готов к диалогу"
         };
-        Sides::new().height(15.0).show(
+        let mut enabled = self.store.settings.wake_enabled;
+        let (_, changed) = Sides::new().height(18.0).show(
             ui,
             |ui| {
                 let (dot, _) = ui.allocate_exact_size(vec2(10.0, 12.0), egui::Sense::hover());
-                let light = if self.busy() || self.speaker.is_some() {
+                let light = if self.busy() || self.speaker.is_some() || self.wake.is_some() {
                     ACCENT
                 } else {
                     MUTED
@@ -375,15 +385,14 @@ impl App {
                 ui.label(regular(status, 11.0, MUTED));
             },
             |ui| {
-                if ui.available_width() > 233.0 {
-                    ui.label(regular(
-                        "Enter — отправить   ·   Shift+Enter — новая строка",
-                        10.0,
-                        MUTED,
-                    ));
-                }
+                ui.checkbox(&mut enabled, "Фоновое прослушивание")
+                    .on_hover_text("Ждать ключевое слово «Орнит» · Esc выключает прослушивание")
+                    .changed()
             },
         );
+        if changed {
+            self.set_wake_enabled(enabled);
+        }
     }
 
     pub(super) fn feed(&mut self, ctx: &Context) {
