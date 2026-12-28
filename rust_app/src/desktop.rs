@@ -8,10 +8,106 @@ use anyhow::{Context, Result, bail, ensure};
 use gio::{AppInfo, AppLaunchContext, prelude::AppInfoExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use walkdir::WalkDir;
 
-use crate::storage::home;
+use crate::{screen::ScreenAccess, storage::home};
+
+mod automation;
+mod documents;
+mod media;
+mod system;
+mod windows;
+pub use system::ModelLogs;
+
+#[derive(Clone)]
+pub struct Tools {
+    automation: automation::Automation,
+    pub model_logs: system::ModelLogs,
+    config: PathBuf,
+}
+
+impl Tools {
+    pub fn new(config: &Path) -> Self {
+        Self {
+            automation: automation::Automation::new(config.join("automation.json")),
+            model_logs: system::ModelLogs::default(),
+            config: config.to_owned(),
+        }
+    }
+
+    pub async fn reminders_due(&self) -> Result<Vec<String>> {
+        self.automation.deliver_due().await
+    }
+
+    pub async fn pair_tv(&self) -> Result<()> {
+        media::pair_tv(&self.config).await
+    }
+
+    pub async fn execute(
+        &self,
+        name: &str,
+        arguments: &str,
+        screen: Option<&ScreenAccess>,
+    ) -> Outcome {
+        if name == "scenario" {
+            return self.automation.scenario(arguments, self, screen).await;
+        }
+        Outcome::from_result(title(name), self.run(name, arguments, screen).await)
+    }
+
+    async fn run(&self, name: &str, args: &str, screen: Option<&ScreenAccess>) -> ToolResult {
+        match name {
+            "open_app" => start_app(args).await,
+            "find_files" => find_files(args).await,
+            "system_audio" => system_audio(args).await,
+            "list_windows" | "focus_window" | "layout_window" => {
+                windows::execute(name, args, screen).await
+            }
+            "system_load" => system::load(args).await,
+            "system_logs" => self.model_logs.recent(args).await,
+            "find_text" => documents::find(args).await,
+            "image_ocr" => documents::ocr(args, screen).await,
+            "reminder" => self.automation.reminder(args),
+            "music" => media::music(args).await,
+            "tv" => media::tv(args, &self.config).await,
+            _ => bail!("Такой инструмент недоступен"),
+        }
+    }
+}
+
+type ToolResult = Result<(String, Value)>;
+
+async fn bounded_output(mut command: Command, time: Duration, limit: u64) -> Result<Vec<u8>> {
+    timeout(time, async {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Не удалось запустить системную программу")?;
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .context("Нет потока результатов")?
+            .take(limit + 1)
+            .read_to_end(&mut output)
+            .await?;
+        ensure!(
+            output.len() as u64 <= limit,
+            "Вывод программы слишком большой"
+        );
+        ensure!(
+            child.wait().await?.success(),
+            "Системная программа вернула ошибку"
+        );
+        Ok(output)
+    })
+    .await
+    .context("Системная программа не ответила вовремя")?
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ActionReport {
@@ -28,7 +124,7 @@ pub struct Outcome {
 }
 
 pub fn schemas() -> Vec<Value> {
-    vec![
+    let mut schemas = vec![
         schema(
             "open_app",
             "Запустить установленное приложение на компьютере. Используй имя из меню или desktop ID. \
@@ -57,7 +153,13 @@ pub fn schemas() -> Vec<Value> {
             }),
             &["action"],
         ),
-    ]
+    ];
+    schemas.extend(windows::schemas());
+    schemas.extend(system::schemas());
+    schemas.extend(documents::schemas());
+    schemas.extend(automation::schemas());
+    schemas.extend(media::schemas());
+    schemas
 }
 
 pub(crate) fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -81,18 +183,19 @@ pub fn title(name: &str) -> &'static str {
         "open_app" => "Запуск приложения",
         "find_files" => "Поиск файлов",
         "system_audio" => "Системный звук",
+        "list_windows" => "Открытые окна",
+        "focus_window" => "Переключение окна",
+        "layout_window" => "Размещение окна",
+        "system_load" => "Нагрузка ПК",
+        "system_logs" => "Диагностика",
+        "find_text" => "Поиск по содержимому",
+        "image_ocr" => "Распознавание текста",
+        "reminder" => "Напоминание",
+        "scenario" => "Сценарий",
+        "music" => "Музыка",
+        "tv" => "Телевизор «Мансарда»",
         _ => "Действие",
     }
-}
-
-pub async fn execute(name: &str, arguments: &str) -> Outcome {
-    let result = match name {
-        "open_app" => start_app(arguments).await,
-        "find_files" => find_files(arguments).await,
-        "system_audio" => system_audio(arguments).await,
-        _ => Err(anyhow::anyhow!("Такой инструмент недоступен")),
-    };
-    Outcome::from_result(title(name), result)
 }
 
 impl Outcome {
@@ -506,7 +609,10 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_sound_request_is_rejected_before_accessing_pulse() {
-        let report = execute("system_audio", r#"{"action":"set","percent":101}"#).await;
+        let config = tempfile::tempdir().unwrap();
+        let report = Tools::new(config.path())
+            .execute("system_audio", r#"{"action":"set","percent":101}"#, None)
+            .await;
         assert!(!report.report.ok);
         assert!(report.report.detail.contains("от 0 до 100"));
     }

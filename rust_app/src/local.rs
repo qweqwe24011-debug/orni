@@ -11,19 +11,24 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use tempfile::TempDir;
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::Mutex,
     time::{sleep, timeout},
 };
 
-use crate::storage::{Settings, home};
+use crate::{
+    desktop::ModelLogs,
+    storage::{Settings, home},
+};
 
 pub const CHAT_URL: &str = "http://localhost/v1/chat/completions";
 const LOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Local {
     running: Arc<Mutex<Option<Running>>>,
+    logs: ModelLogs,
 }
 
 #[derive(PartialEq)]
@@ -107,6 +112,13 @@ pub fn open_models_folder() -> Result<()> {
 }
 
 impl Local {
+    pub fn new(logs: ModelLogs) -> Self {
+        Self {
+            running: Arc::new(Mutex::new(None)),
+            logs,
+        }
+    }
+
     pub async fn client(&self, settings: &Settings, model: &str) -> Result<reqwest::Client> {
         let launch = Launch {
             model: model.to_owned(),
@@ -128,7 +140,7 @@ impl Local {
                 .await
                 .context("Не удалось остановить предыдущую модель")?;
         }
-        let running = Running::start(launch).await?;
+        let running = Running::start(launch, self.logs.clone()).await?;
         let http = running.http.clone();
         *active = Some(running);
         Ok(http)
@@ -136,7 +148,7 @@ impl Local {
 }
 
 impl Running {
-    async fn start(launch: Launch) -> Result<Self> {
+    async fn start(launch: Launch, logs: ModelLogs) -> Result<Self> {
         let (weights, projector) = model_paths(&launch.model)?;
         let runtime = tempfile::Builder::new()
             .prefix("ornit-llama-")
@@ -182,7 +194,7 @@ impl Running {
                 "--reasoning",
                 if launch.think { "auto" } else { "off" },
             ])
-            .args(["--no-webui", "--log-disable"]);
+            .args(["--no-webui", "--log-verbosity", "2"]);
         if launch.batch > 0 {
             command.args([
                 "--batch-size",
@@ -197,10 +209,18 @@ impl Running {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .context("Не удалось запустить llama-server. Проверьте установку llama.cpp")?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    logs.observe(&line);
+                }
+            });
+        }
         timeout(LOAD_TIMEOUT, async {
             loop {
                 ensure!(

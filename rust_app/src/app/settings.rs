@@ -225,7 +225,7 @@ impl App {
         });
     }
 
-    fn audio_settings(&self, ui: &mut Ui, draft: &mut Settings) {
+    fn audio_settings(&mut self, ui: &mut Ui, draft: &mut Settings) {
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let refresh = Sides::new()
@@ -271,6 +271,20 @@ impl App {
                 columns[1].label(regular("Громкость", 11.0, MUTED));
                 columns[1].add(Slider::new(&mut draft.tts_volume, 0.0..=1.0));
             });
+        });
+        card(SURFACE, 10, 11).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_label(
+                ui,
+                "Chromecast «Мансарда»",
+                "Подтвердите привязку, когда телевизор доступен в вашей локальной сети.",
+            );
+            if ui
+                .add_enabled(!self.tv_pairing, Button::new("Привязать ТВ"))
+                .clicked()
+            {
+                self.pair_tv();
+            }
         });
     }
 }

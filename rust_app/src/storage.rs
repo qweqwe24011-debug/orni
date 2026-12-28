@@ -191,6 +191,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn open() -> Result<Self> {
         let root = env::var_os("ORNIT_RUST_CONFIG")
             .map(PathBuf::from)
@@ -321,7 +325,7 @@ fn load_or_import<T: DeserializeOwned>(local: &Path, legacy: &Path) -> Result<(O
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -335,7 +339,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         .map_err(|_| anyhow::anyhow!("Не удалось прочитать формат {}", path.display()))
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let write = || -> Result<()> {
         let mut file = NamedTempFile::new_in(path.parent().context("Нет каталога для файла")?)?;
         {

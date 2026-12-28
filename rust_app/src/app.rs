@@ -33,6 +33,8 @@ enum Event {
     Devices(anyhow::Result<(Devices, Devices)>),
     ScreenOpened(anyhow::Result<Arc<ScreenAccess>>),
     ScreenClosed(Arc<ScreenAccess>),
+    Reminders(Vec<String>),
+    TvPaired(anyhow::Result<()>),
 }
 
 #[derive(Clone)]
@@ -80,6 +82,7 @@ pub struct App {
     api_models: Vec<String>,
     inputs: Devices,
     outputs: Devices,
+    tv_pairing: bool,
     delete_chat: Option<String>,
 }
 
@@ -127,9 +130,23 @@ impl App {
             api_models: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            tv_pairing: false,
             delete_chat: None,
         };
         app.refresh_models();
+        let tools = app.client.tools.clone();
+        let events = app.events.clone();
+        app.runtime.spawn(async move {
+            let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                timer.tick().await;
+                if let Ok(due) = tools.reminders_due().await
+                    && !due.is_empty()
+                {
+                    events.send(Event::Reminders(due));
+                }
+            }
+        });
         app
     }
 
@@ -164,6 +181,15 @@ impl App {
             events.send(Event::Devices(
                 inputs.and_then(|inputs| outputs.map(|outputs| (inputs, outputs))),
             ));
+        });
+    }
+
+    fn pair_tv(&mut self) {
+        self.tv_pairing = true;
+        let tools = self.client.tools.clone();
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            events.send(Event::TvPaired(tools.pair_tv().await));
         });
     }
 
@@ -425,6 +451,14 @@ impl App {
                 }
                 Event::Wake(..) | Event::WakePhase(..) => {}
                 Event::AudioError(error) => self.notice = error,
+                Event::Reminders(due) => self.notice = format!("Напоминания: {}", due.join(" · ")),
+                Event::TvPaired(result) => {
+                    self.tv_pairing = false;
+                    match result {
+                        Ok(()) => self.notice = "Chromecast «Мансарда» привязан".into(),
+                        Err(error) => self.notice(error),
+                    }
+                }
                 Event::LocalModels(Ok(models)) => self.local_models = models,
                 Event::ApiModels(Ok(models)) => self.api_models = models,
                 Event::Devices(Ok((inputs, outputs))) => {

@@ -177,6 +177,27 @@ impl ScreenAccess {
         self.stop.cancel();
     }
 
+    pub fn monitor(&self) -> Option<((i32, i32), (i32, i32))> {
+        Some((self.stream.position()?, self.stream.size()?))
+    }
+
+    pub async fn snap_shortcut(&self, right: bool) -> Result<()> {
+        let keys = [125, 42, if right { 106 } else { 105 }];
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => bail!("Доступ к экрану остановлен"),
+            result = timeout(PORTAL_TIMEOUT, self.tap_keys(&keys)) => {
+                match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.revoke();
+                        bail!("Портал не подтвердил отправку клавиш, сессия остановлена");
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn watch(&self) {
         let disconnected = async {
             match self.session.receive_closed().await {
@@ -353,26 +374,7 @@ impl ScreenAccess {
             }
             InputAction::Key => {
                 let keys = keyboard_codes(args.key.as_deref().context("Укажите клавишу")?)?;
-                let mut pressed = Vec::new();
-                let mut sent = Ok(());
-                for code in keys {
-                    sent = self
-                        .remote
-                        .notify_keyboard_keycode(&self.session, code, KeyState::Pressed)
-                        .await;
-                    if sent.is_err() {
-                        break;
-                    }
-                    pressed.push(code);
-                }
-                for code in pressed.into_iter().rev() {
-                    let released = self
-                        .remote
-                        .notify_keyboard_keycode(&self.session, code, KeyState::Released)
-                        .await;
-                    sent = sent.and(released);
-                }
-                sent.context("Портал не подтвердил нажатие клавиши")?;
+                self.tap_keys(&keys).await?;
                 Ok("Нажатие клавиш передано системе".into())
             }
             InputAction::Type => {
@@ -397,6 +399,29 @@ impl ScreenAccess {
             }
         }
     }
+
+    async fn tap_keys(&self, keys: &[i32]) -> Result<()> {
+        let mut pressed = Vec::new();
+        let mut sent = Ok(());
+        for &code in keys {
+            sent = self
+                .remote
+                .notify_keyboard_keycode(&self.session, code, KeyState::Pressed)
+                .await;
+            if sent.is_err() {
+                break;
+            }
+            pressed.push(code);
+        }
+        for code in pressed.into_iter().rev() {
+            let released = self
+                .remote
+                .notify_keyboard_keycode(&self.session, code, KeyState::Released)
+                .await;
+            sent = sent.and(released);
+        }
+        sent.context("Портал не подтвердил нажатие клавиши")
+    }
 }
 
 fn gstreamer(program: &str) -> Command {
@@ -417,6 +442,10 @@ pub struct Captured {
 }
 
 impl Captured {
+    pub fn jpeg(&self) -> &[u8] {
+        &self.jpeg
+    }
+
     pub fn attachment(&self) -> Value {
         json!({
             "role": "user",
