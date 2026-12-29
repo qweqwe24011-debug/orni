@@ -7,7 +7,7 @@ use eframe::egui::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounts::{Accounts, Pending, Provider, Registration},
+    accounts::{Accounts, DevicePrompt, Pending, Provider, Registration},
     audio::Devices,
     desktop::catalog,
     local,
@@ -35,11 +35,13 @@ pub(super) struct Connections {
     provider: Provider,
     registration: Registration,
     labels: BTreeMap<Provider, String>,
+    registered: BTreeMap<Provider, bool>,
     youtube_key: String,
     youtube_saved: bool,
     vk_callback: String,
     pub(super) running: Option<CancellationToken>,
     pub(super) vk: Option<Pending>,
+    pub(super) device: Option<DevicePrompt>,
     music_track: String,
     filter: String,
 }
@@ -50,11 +52,13 @@ impl Default for Connections {
             provider: Provider::Google,
             registration: Registration::default(),
             labels: BTreeMap::new(),
+            registered: BTreeMap::new(),
             youtube_key: String::new(),
             youtube_saved: false,
             vk_callback: String::new(),
             running: None,
             vk: None,
+            device: None,
             music_track: String::new(),
             filter: String::new(),
         }
@@ -64,6 +68,7 @@ impl Default for Connections {
 impl Connections {
     pub(super) fn refresh(&mut self, accounts: &Accounts) -> anyhow::Result<()> {
         self.labels = accounts.labels()?;
+        self.registered = accounts.registrations()?;
         self.youtube_saved = accounts.youtube_key_present()?;
         Ok(())
     }
@@ -343,7 +348,7 @@ impl App {
     fn connections_page(&mut self, ui: &mut Ui) {
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_label(ui, "Аккаунты", "Вход через официальную страницу сервиса. Ключи и токены хранятся только в локальном профиле.");
+            section_label(ui, "Аккаунты", "Настройте регистрацию приложения один раз. При следующих входах достаточно подтвердить доступ на сайте сервиса.");
             let pending = self.connections.running.is_some() || self.connections.vk.is_some();
             let previous = self.connections.provider;
             ui.add_enabled_ui(!pending, |ui| {
@@ -369,7 +374,17 @@ impl App {
                     }
                 }
             }
-            if self.connections.vk.is_some() {
+            if let Some(device) = &self.connections.device {
+                ui.label(regular(format!("Введите этот код на странице {}. Он действует несколько минут.", device.provider.name()), 12.0, MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(emphasis(&device.code, 19.0));
+                    if ui.button("Скопировать код").clicked() {
+                        ui.ctx().copy_text(device.code.clone());
+                    }
+                });
+                ui.hyperlink_to("Открыть официальную страницу входа ↗", device.page);
+                ui.label(regular("После подтверждения «Орнит» подключит аккаунт автоматически.", 12.0, MUTED));
+            } else if self.connections.vk.is_some() {
                 ui.label(regular("После входа в VK скопируйте адрес возврата localhost из браузера. Страница localhost может не открыться.", 12.0, MUTED));
                 field(ui, &mut self.connections.vk_callback, "Адрес возврата VK ID", true);
                 if ui.add_enabled(!self.connections.vk_callback.trim().is_empty(), Button::new("Завершить привязку")).clicked()
@@ -379,25 +394,56 @@ impl App {
                     self.finish_vk(pending, callback);
                 }
             } else if self.connections.running.is_none() {
-                ui.hyperlink_to("Кабинет разработчика ↗", provider.developer_url());
-                ui.label(regular(format!("Callback: {}", provider.redirect()), 11.0, MUTED));
-                field(ui, &mut self.connections.registration.client_id, "Client ID", false);
-                if provider != Provider::Vk {
-                    field(ui, &mut self.connections.registration.client_secret,
-                        if provider.needs_secret() { "Client Secret" } else { "Client Secret (если требуется)" }, true);
+                if let Some(&has_secret) = self.connections.registered.get(&provider) {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!provider.needs_secret() || has_secret, Button::new("Войти в браузере")).clicked() {
+                            match self.client.tools.accounts.registration(provider) {
+                                Ok(registration) => self.connect_account(provider, registration),
+                                Err(error) => self.notice(error),
+                            }
+                        }
+                        if provider.device_page().is_some()
+                            && ui.add_enabled(provider.device_code_available(has_secret), Button::new("Войти по коду")).clicked()
+                        {
+                            self.connect_account_by_code(provider);
+                        }
+                    });
                 }
-                let ready = !self.connections.registration.client_id.trim().is_empty()
-                    && (!provider.needs_secret() || !self.connections.registration.client_secret.trim().is_empty());
-                if ui.add_enabled(ready, Button::new("Войти в аккаунт")).clicked() {
-                    let registration = std::mem::take(&mut self.connections.registration);
-                    self.connect_account(provider, registration);
-                }
+                egui::CollapsingHeader::new("Разовая настройка OAuth")
+                    .id_salt(provider.name())
+                    .default_open(!self.connections.registered.contains_key(&provider))
+                    .show(ui, |ui| {
+                        ui.hyperlink_to("Кабинет разработчика ↗", provider.developer_url());
+                        ui.label(regular(format!("Callback для входа в браузере: {}", provider.redirect()), 11.0, MUTED));
+                        if provider == Provider::Github {
+                            ui.label(regular("Для входа по коду включите Device Flow в настройках OAuth App. Для этого способа Client Secret не нужен.", 11.0, MUTED));
+                        } else if provider == Provider::Yandex {
+                            ui.label(regular("Для входа по коду Яндекс требует Client Secret приложения.", 11.0, MUTED));
+                        }
+                        field(ui, &mut self.connections.registration.client_id, "Client ID", false);
+                        if provider != Provider::Vk {
+                            field(ui, &mut self.connections.registration.client_secret, "Client Secret", true);
+                        }
+                        let ready = !self.connections.registration.client_id.trim().is_empty();
+                        if ui.add_enabled(ready, Button::new("Сохранить настройку")).clicked() {
+                            let registration = std::mem::take(&mut self.connections.registration);
+                            match self.client.tools.accounts.save_registration(provider, registration) {
+                                Ok(()) => {
+                                    self.notice = "Настройка сохранена. Теперь можно войти в аккаунт.".into();
+                                    self.refresh_accounts();
+                                    ui.ctx().request_repaint();
+                                }
+                                Err(error) => self.notice(error),
+                            }
+                        }
+                    });
             }
             if pending && ui.button("Отменить вход").clicked() {
                 if let Some(stop) = &self.connections.running {
                     stop.cancel();
                 }
                 self.connections.vk = None;
+                self.connections.device = None;
                 self.connections.vk_callback.clear();
                 self.notice = "Привязка отменена".into();
             }

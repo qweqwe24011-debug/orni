@@ -8,7 +8,7 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounts::{Pending, Provider, Registration},
+    accounts::{DevicePrompt, Pending, Provider, Registration},
     audio::{self, Devices, WakePhase},
     desktop::ActionReport,
     local,
@@ -37,6 +37,7 @@ enum Event {
     Reminders(Vec<String>),
     TvPaired(anyhow::Result<()>),
     AccountDone(anyhow::Result<()>),
+    AccountCode(DevicePrompt),
     VkReady(anyhow::Result<Pending>),
     MusicResult(String),
 }
@@ -218,6 +219,29 @@ impl App {
                     accounts.connect(provider, registration, stop).await,
                 ));
             }
+        });
+    }
+
+    fn connect_account_by_code(&mut self, provider: Provider) {
+        let registration = match self.client.tools.accounts.registration(provider) {
+            Ok(registration) => registration,
+            Err(error) => {
+                self.notice(error);
+                return;
+            }
+        };
+        self.notice.clear();
+        let stop = CancellationToken::new();
+        self.connections.running = Some(stop.clone());
+        let accounts = self.client.tools.accounts.clone();
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            let result = accounts
+                .connect_device(provider, registration, stop, |prompt| {
+                    events.send(Event::AccountCode(prompt));
+                })
+                .await;
+            events.send(Event::AccountDone(result));
         });
     }
 
@@ -522,12 +546,23 @@ impl App {
                 }
                 Event::AccountDone(result) => {
                     self.connections.running = None;
+                    self.connections.device = None;
                     match result {
                         Ok(()) => {
                             self.notice = "Аккаунт подключён".into();
                             self.refresh_accounts();
                         }
                         Err(error) => self.notice(error),
+                    }
+                }
+                Event::AccountCode(prompt) => {
+                    if self
+                        .connections
+                        .running
+                        .as_ref()
+                        .is_some_and(|stop| !stop.is_cancelled())
+                    {
+                        self.connections.device = Some(prompt);
                     }
                 }
                 Event::VkReady(result) => {

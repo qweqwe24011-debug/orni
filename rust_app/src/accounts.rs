@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -73,6 +73,18 @@ impl Provider {
         matches!(self, Self::Google | Self::Github)
     }
 
+    pub fn device_page(self) -> Option<&'static str> {
+        match self {
+            Self::Yandex => Some("https://oauth.yandex.ru/device"),
+            Self::Github => Some("https://github.com/login/device"),
+            _ => None,
+        }
+    }
+
+    pub fn device_code_available(self, has_secret: bool) -> bool {
+        self == Self::Github || (self == Self::Yandex && has_secret)
+    }
+
     fn authorize_url(self) -> &'static str {
         match self {
             Self::Google => "https://accounts.google.com/o/oauth2/v2/auth",
@@ -123,6 +135,7 @@ struct Linked {
 struct Vault {
     youtube_key: String,
     accounts: BTreeMap<Provider, Linked>,
+    registrations: BTreeMap<Provider, Registration>,
 }
 
 #[derive(Clone)]
@@ -139,6 +152,20 @@ pub struct Pending {
     verifier: String,
     state: String,
     expires_at: u64,
+}
+
+pub struct DevicePrompt {
+    pub provider: Provider,
+    pub page: &'static str,
+    pub code: String,
+}
+
+#[derive(Deserialize)]
+struct DeviceCode {
+    device_code: String,
+    user_code: String,
+    expires_in: u64,
+    interval: Option<u64>,
 }
 
 enum Callback {
@@ -195,6 +222,48 @@ impl Accounts {
             .collect())
     }
 
+    pub fn registrations(&self) -> Result<BTreeMap<Provider, bool>> {
+        let vault = self.vault()?;
+        let mut configured: BTreeMap<_, _> = vault
+            .accounts
+            .iter()
+            .map(|(&provider, linked)| (provider, !linked.registration.client_secret.is_empty()))
+            .collect();
+        configured.extend(
+            vault
+                .registrations
+                .into_iter()
+                .map(|(provider, registration)| (provider, !registration.client_secret.is_empty())),
+        );
+        Ok(configured)
+    }
+
+    pub fn registration(&self, provider: Provider) -> Result<Registration> {
+        let mut vault = self.vault()?;
+        vault
+            .registrations
+            .remove(&provider)
+            .or_else(|| {
+                vault
+                    .accounts
+                    .remove(&provider)
+                    .map(|linked| linked.registration)
+            })
+            .with_context(|| format!("Сначала настройте приложение для {}", provider.name()))
+    }
+
+    pub fn save_registration(&self, provider: Provider, registration: Registration) -> Result<()> {
+        let registration = validate_registration(registration)?;
+        ensure!(
+            provider != Provider::Google || !registration.client_secret.is_empty(),
+            "Укажите Client Secret настольного клиента Google"
+        );
+        self.update(|vault| {
+            vault.registrations.insert(provider, registration);
+            Ok(())
+        })
+    }
+
     pub fn youtube_key_present(&self) -> Result<bool> {
         Ok(!self.vault()?.youtube_key.is_empty())
     }
@@ -216,9 +285,100 @@ impl Accounts {
 
     pub fn disconnect(&self, provider: Provider) -> Result<()> {
         self.update(|vault| {
-            vault.accounts.remove(&provider);
+            if let Some(linked) = vault.accounts.remove(&provider) {
+                vault
+                    .registrations
+                    .entry(provider)
+                    .or_insert(linked.registration);
+            }
             Ok(())
         })
+    }
+
+    pub async fn connect_device(
+        &self,
+        provider: Provider,
+        registration: Registration,
+        stop: CancellationToken,
+        show: impl FnOnce(DevicePrompt),
+    ) -> Result<()> {
+        let registration = validate_registration(registration)?;
+        let page = provider
+            .device_page()
+            .context("Этот сервис использует вход в браузере")?;
+        ensure!(
+            provider.device_code_available(!registration.client_secret.is_empty()),
+            "Для входа по коду Яндекса настройте Client Secret"
+        );
+        let endpoint = if provider == Provider::Yandex {
+            "https://oauth.yandex.ru/device/code"
+        } else {
+            "https://github.com/login/device/code"
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => bail!("Привязка отменена"),
+            result = async {
+                let code: DeviceCode = self.request(self.http.post(endpoint).form(&[
+                    ("client_id", registration.client_id.as_str()), ("scope", provider.scope()),
+                ])).await.context("Не удалось получить код. Проверьте регистрацию клиента и разрешение Device Flow")?;
+                ensure!(valid_user_code(&code.user_code)
+                    && !code.device_code.is_empty() && code.device_code.len() <= 4096
+                    && code.expires_in > 0, "Сервис вернул неверный код");
+                let lifetime = Duration::from_secs(code.expires_in.min(900));
+                let delay = code.interval.unwrap_or(5).max(1);
+                show(DevicePrompt { provider, page, code: code.user_code });
+                let response = timeout(lifetime, self.poll_device(provider, &registration, &code.device_code, delay)).await
+                    .context("Срок кода истёк. Запросите новый")??;
+                self.save_link(provider, registration, None, response).await
+            } => result,
+        }
+    }
+
+    async fn poll_device(
+        &self,
+        provider: Provider,
+        registration: &Registration,
+        code: &str,
+        mut delay: u64,
+    ) -> Result<TokenResponse> {
+        let mut form = vec![("client_id", registration.client_id.as_str())];
+        if provider == Provider::Yandex {
+            form.extend([
+                ("grant_type", "device_code"),
+                ("code", code),
+                ("client_secret", registration.client_secret.as_str()),
+            ]);
+        } else {
+            form.extend([
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", code),
+            ]);
+        }
+        loop {
+            sleep(Duration::from_secs(delay)).await;
+            let response: TokenResponse = self
+                .response_json(self.http.post(provider.token_url()).form(&form), true)
+                .await?;
+            match response.error.as_deref() {
+                None if response
+                    .access_token
+                    .as_ref()
+                    .is_some_and(|token| !token.is_empty()) =>
+                {
+                    return Ok(response);
+                }
+                Some("authorization_pending") => {}
+                Some("slow_down") => {
+                    delay = delay.saturating_add(5).max(response.interval.unwrap_or(0))
+                }
+                Some("access_denied") => bail!("Вход отменён на странице сервиса"),
+                Some("expired_token" | "invalid_grant") => {
+                    bail!("Срок кода истёк. Запросите новый")
+                }
+                _ => bail!("Сервис не подтвердил вход по коду. Проверьте регистрацию приложения"),
+            }
+        }
     }
 
     pub async fn connect(
@@ -306,22 +466,33 @@ impl Accounts {
         if pending.provider == Provider::Vk && response.state.as_deref() != Some(&pending.state) {
             bail!("VK не подтвердил состояние запроса");
         }
+        self.save_link(pending.provider, pending.registration, device_id, response)
+            .await
+    }
+
+    async fn save_link(
+        &self,
+        provider: Provider,
+        registration: Registration,
+        device_id: Option<String>,
+        response: TokenResponse,
+    ) -> Result<()> {
         let access_token = response
             .access_token
             .filter(|value| !value.is_empty())
             .context("Провайдер не выдал токен")?;
         let display_name = self
-            .profile(
-                pending.provider,
-                &pending.registration.client_id,
-                &access_token,
-            )
+            .profile(provider, &registration.client_id, &access_token)
             .await?;
         self.update(|vault| {
+            vault
+                .registrations
+                .entry(provider)
+                .or_insert_with(|| registration.clone());
             vault.accounts.insert(
-                pending.provider,
+                provider,
                 Linked {
-                    registration: pending.registration,
+                    registration,
                     display_name,
                     access_token,
                     refresh_token: response.refresh_token,
@@ -434,13 +605,22 @@ impl Accounts {
     }
 
     async fn request<T: serde::de::DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+        self.response_json(request, false).await
+    }
+
+    async fn response_json<T: serde::de::DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        oauth_device_error: bool,
+    ) -> Result<T> {
         let response = request
             .header("Accept", "application/json")
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Сервис не ответил"))?;
         ensure!(
-            response.status().is_success(),
+            response.status().is_success()
+                || (oauth_device_error && response.status() == reqwest::StatusCode::BAD_REQUEST),
             "Сервис ответил HTTP {}",
             response.status().as_u16()
         );
@@ -614,7 +794,7 @@ pub fn schemas() -> [Value; 3] {
     ]
 }
 
-fn prepare(provider: Provider, mut registration: Registration) -> Result<(Pending, Url)> {
+fn validate_registration(mut registration: Registration) -> Result<Registration> {
     registration.client_id = registration.client_id.trim().to_owned();
     registration.client_secret = registration.client_secret.trim().to_owned();
     ensure!(
@@ -626,13 +806,18 @@ fn prepare(provider: Provider, mut registration: Registration) -> Result<(Pendin
         "Проверьте Client ID"
     );
     ensure!(
-        !provider.needs_secret() || !registration.client_secret.is_empty(),
-        "Укажите Client Secret из кабинета разработчика"
-    );
-    ensure!(
         registration.client_secret.len() <= 512
             && !registration.client_secret.chars().any(char::is_control),
         "Проверьте Client Secret"
+    );
+    Ok(registration)
+}
+
+fn prepare(provider: Provider, registration: Registration) -> Result<(Pending, Url)> {
+    let registration = validate_registration(registration)?;
+    ensure!(
+        !provider.needs_secret() || !registration.client_secret.is_empty(),
+        "Укажите Client Secret из кабинета разработчика или выберите вход по коду"
     );
     let pending = Pending {
         provider,
@@ -671,6 +856,13 @@ fn random() -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
+}
+
+fn valid_user_code(code: &str) -> bool {
+    (4..=24).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 fn unix_now() -> u64 {
@@ -839,6 +1031,8 @@ struct TokenResponse {
     refresh_token: Option<String>,
     expires_in: Option<u64>,
     state: Option<String>,
+    error: Option<String>,
+    interval: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -925,6 +1119,52 @@ mod tests {
         );
         fs::set_permissions(&accounts.file, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(accounts.youtube_key_present().is_err());
+    }
+
+    #[test]
+    fn registration_remains_after_unlinking_a_legacy_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::new(dir.path()).unwrap();
+        accounts
+            .update(|vault| {
+                vault.accounts.insert(
+                    Provider::Yandex,
+                    Linked {
+                        registration: Registration {
+                            client_id: "sample_id".into(),
+                            client_secret: "sample_secret".into(),
+                        },
+                        display_name: "Тест".into(),
+                        access_token: "sample_token".into(),
+                        refresh_token: None,
+                        expires_at: None,
+                        device_id: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            accounts.registrations().unwrap().get(&Provider::Yandex),
+            Some(&true)
+        );
+        accounts.disconnect(Provider::Yandex).unwrap();
+        assert!(accounts.labels().unwrap().is_empty());
+        assert_eq!(
+            accounts.registration(Provider::Yandex).unwrap().client_id,
+            "sample_id"
+        );
+        assert!(
+            !accounts
+                .vault()
+                .unwrap()
+                .accounts
+                .contains_key(&Provider::Yandex)
+        );
+        assert!(Provider::Github.device_code_available(false));
+        assert!(!Provider::Yandex.device_code_available(false));
+        assert!(valid_user_code("ABCD-EF01"));
+        assert!(!valid_user_code("code\nanother"));
     }
 
     #[test]
