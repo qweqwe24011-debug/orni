@@ -8,7 +8,7 @@ use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    accounts::{DevicePrompt, Pending, Provider, Registration},
+    accounts::{DevicePrompt, MusicCode, Pending, Provider, Registration},
     audio::{self, Devices, WakePhase},
     desktop::ActionReport,
     local,
@@ -19,6 +19,7 @@ use crate::{
 
 mod appearance;
 mod interface;
+mod music;
 mod settings;
 
 enum Event {
@@ -38,6 +39,8 @@ enum Event {
     TvPaired(anyhow::Result<()>),
     AccountDone(anyhow::Result<()>),
     AccountCode(DevicePrompt),
+    MusicCode(MusicCode),
+    MusicAccountDone(anyhow::Result<()>),
     GithubProfileSaved(anyhow::Result<String>),
     VkReady(anyhow::Result<Pending>),
     MusicResult(String),
@@ -301,6 +304,11 @@ impl App {
         if self.busy() || text.trim().is_empty() {
             return;
         }
+        if let Some(cleaned) = without_login_links(&text) {
+            self.composer = cleaned;
+            self.notice = "Сообщение не отправлено. Ссылка для входа удалена. Аккаунты подключаются в настройках.".into();
+            return;
+        }
         self.notice.clear();
         self.stop_speech();
         self.stop_wake();
@@ -549,6 +557,8 @@ impl App {
                 Event::Wake(..) | Event::WakePhase(..) => {}
                 Event::AudioError(error) => self.notice = error,
                 Event::MusicResult(result) => self.notice = result,
+                Event::MusicCode(code) => self.show_music_code(code),
+                Event::MusicAccountDone(result) => self.finish_music_account(result),
                 Event::Reminders(due) => self.notice = format!("Напоминания: {}", due.join(" · ")),
                 Event::TvPaired(result) => {
                     self.tv_pairing = false;
@@ -703,10 +713,57 @@ impl eframe::App for App {
         self.footer(ctx);
         self.feed(ctx);
         self.settings_window(ctx);
+        if self.draft.is_none() || self.settings_page != settings::Page::Connections {
+            self.connections.music.cancel_login();
+        }
         self.dialogs(ctx);
         self.listen_for_wake();
         if self.speaker.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+    }
+}
+
+fn without_login_links(text: &str) -> Option<String> {
+    if !text.contains("://") {
+        return None;
+    }
+    let mut removed = false;
+    let cleaned = text
+        .split_inclusive(char::is_whitespace)
+        .map(|part| {
+            if part.contains("://") {
+                let lower = part.to_ascii_lowercase();
+                if lower.contains("access_token=")
+                    || lower.contains("refresh_token=")
+                    || (lower.contains("state=")
+                        && (lower.contains("?code=") || lower.contains("&code=")))
+                {
+                    removed = true;
+                    return &part[part.trim_end().len()..];
+                }
+            }
+            part
+        })
+        .collect();
+    removed.then_some(cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_login_links;
+
+    #[test]
+    fn oauth_redirects_do_not_belong_in_chat_history() {
+        assert_eq!(
+            without_login_links("адрес https://music.yandex.ru/#access_token=sample\nтекст")
+                .as_deref(),
+            Some("адрес \nтекст")
+        );
+        assert_eq!(
+            without_login_links("http://localhost/?state=demo&code=sample").as_deref(),
+            Some("")
+        );
+        assert!(without_login_links("Открой https://music.yandex.ru/").is_none());
     }
 }

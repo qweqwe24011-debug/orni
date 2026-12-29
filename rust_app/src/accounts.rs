@@ -26,6 +26,10 @@ use crate::{
     storage::{read_json, write_json},
 };
 
+mod yandex_music;
+
+pub use yandex_music::{MusicCode, MusicProfile};
+
 const LOOPBACK: &str = "http://127.0.0.1:8766/oauth/callback";
 const VK_REDIRECT: &str = "http://localhost";
 const SESSION_TIME: Duration = Duration::from_secs(180);
@@ -137,6 +141,8 @@ struct Vault {
     accounts: BTreeMap<Provider, Linked>,
     registrations: BTreeMap<Provider, Registration>,
     github_profile: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    yandex_music: Vec<yandex_music::Session>,
 }
 
 #[derive(Clone)]
@@ -572,10 +578,12 @@ impl Accounts {
 
     async fn token(&self, provider: Provider) -> Result<String> {
         let _guard = self.refresh.lock().await;
-        let linked =
-            self.vault()?.accounts.remove(&provider).with_context(|| {
-                format!("Подключите {} в Настройки → Подключения", provider.name())
-            })?;
+        let linked = self.vault()?.accounts.remove(&provider).with_context(|| {
+            format!(
+                "Подключите {} в Настройки → Подключения → Другие сервисы",
+                provider.name()
+            )
+        })?;
         if linked
             .expires_at
             .is_none_or(|expires| expires > unix_now() + 30)
@@ -676,7 +684,14 @@ impl Accounts {
             "youtube_search" => self.youtube(args).await,
             "account_status" if local => {
                 let args: AccountQuery = decode(args)?;
-                if let Some(provider) = args.provider {
+                if let Some(target) = args.provider {
+                    let AccountTarget::Id(provider) = target else {
+                        let profile = self.check_music_account(None).await?;
+                        return Ok((
+                            "Яндекс Музыка: аккаунт подтверждён".into(),
+                            json!({"provider":"Яндекс Музыка","display_name":profile.name,"plus":profile.plus}),
+                        ));
+                    };
                     let vault = self.vault()?;
                     let linked = vault
                         .accounts
@@ -691,10 +706,12 @@ impl Accounts {
                         json!({"provider":provider.name(),"display_name":name}),
                     ));
                 }
-                let labels = self.labels()?;
+                let vault = self.vault()?;
+                let mut providers: Vec<_> = vault.accounts.keys().map(|id| id.name()).collect();
+                providers.extend(vault.yandex_music.iter().map(|_| "Яндекс Музыка"));
                 Ok((
-                    format!("Подключено аккаунтов: {}", labels.len()),
-                    json!({"providers":labels.keys().map(|provider| provider.name()).collect::<Vec<_>>()}),
+                    format!("Подключено аккаунтов: {}", providers.len()),
+                    json!({"providers":providers}),
                 ))
             }
             "github_read" if local => self.github(args).await,
@@ -723,7 +740,7 @@ impl Accounts {
         let request = if vault.youtube_key.is_empty() {
             ensure!(
                 vault.accounts.contains_key(&Provider::Google),
-                "Подключите Google или укажите ключ YouTube Data API в Настройки → Подключения"
+                "Для поиска видео подключите Google в Настройки → Подключения → Другие сервисы"
             );
             request.bearer_auth(self.token(Provider::Google).await?)
         } else {
@@ -752,7 +769,7 @@ impl Accounts {
                         .query(&[("visibility", "public"), ("affiliation", "owner")])
                 } else {
                     bail!(
-                        "Укажите ник или ссылку на профиль GitHub. Его можно запомнить в Настройки → Подключения → GitHub"
+                        "Укажите ник или ссылку на профиль GitHub. Его можно запомнить в Настройки → Подключения → Другие сервисы → GitHub"
                     );
                 };
                 self.request(request.query(&[("sort", "updated"), ("per_page", "10")]))
@@ -816,8 +833,8 @@ pub fn schemas() -> [Value; 3] {
         ),
         schema(
             "account_status",
-            "Проверить, какие аккаунты подключены. Укажи provider, если пользователь просит подтвердить профиль конкретного сервиса.",
-            json!({"provider":{"type":"string","enum":["google","github","yandex","vk"]}}),
+            "Проверить подключённые аккаунты. Для основного аккаунта Яндекс Музыки и статуса Плюса укажи yandex_music, для Яндекс ID — yandex.",
+            json!({"provider":{"type":"string","enum":["google","github","yandex","yandex_music","vk"]}}),
             &[],
         ),
         schema(
@@ -1112,9 +1129,17 @@ struct TokenResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AccountTarget {
+    YandexMusic,
+    #[serde(untagged)]
+    Id(Provider),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountQuery {
-    provider: Option<Provider>,
+    provider: Option<AccountTarget>,
 }
 
 #[derive(Deserialize)]

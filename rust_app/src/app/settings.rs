@@ -32,6 +32,7 @@ pub(super) enum Page {
 }
 
 pub(super) struct Connections {
+    pub(super) music: super::music::Music,
     provider: Provider,
     registration: Registration,
     labels: BTreeMap<Provider, String>,
@@ -52,6 +53,7 @@ pub(super) struct Connections {
 impl Default for Connections {
     fn default() -> Self {
         Self {
+            music: Default::default(),
             provider: Provider::Google,
             registration: Registration::default(),
             labels: BTreeMap::new(),
@@ -73,6 +75,7 @@ impl Default for Connections {
 
 impl Connections {
     pub(super) fn refresh(&mut self, accounts: &Accounts) -> anyhow::Result<()> {
+        self.music.refresh(accounts)?;
         self.labels = accounts.labels()?;
         self.registered = accounts.registrations()?;
         self.github_profile = accounts.github_profile()?;
@@ -153,6 +156,13 @@ impl App {
                 rule(ui);
                 if !self.notice.is_empty() {
                     ui.label(regular(&self.notice, 12.0, TEXT));
+                }
+                if self.settings_page == Page::Connections && self.connections.music.busy() {
+                    return if close {
+                        Action::Close
+                    } else {
+                        Action::Continue
+                    };
                 }
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), 34.0),
@@ -353,6 +363,20 @@ impl App {
     }
 
     fn connections_page(&mut self, ui: &mut Ui) {
+        let other_pending = self.connections.running.is_some() || self.connections.vk.is_some();
+        if !other_pending {
+            self.music_card(ui);
+            if self.connections.music.busy() {
+                return;
+            }
+        }
+        egui::CollapsingHeader::new("Другие сервисы: Google, GitHub, Яндекс ID и VK")
+            .open(other_pending.then_some(true))
+            .show_unindented(ui, |ui| self.other_accounts(ui));
+        self.local_music_card(ui);
+    }
+
+    fn other_accounts(&mut self, ui: &mut Ui) {
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
             section_label(ui, "Аккаунты", "Выберите сервис и войдите на его официальной странице.");
@@ -462,20 +486,39 @@ impl App {
         });
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_label(ui, "Поиск YouTube", "Использует YouTube Data API v3: подключённый Google или отдельный API-ключ. Результаты со ссылками появляются в чате.");
+            section_label(
+                ui,
+                "Поиск YouTube",
+                "Для поиска видео подключите Google. Названия и ссылки появятся в чате.",
+            );
             egui::CollapsingHeader::new("Настройка API для разработчика").show(ui, |ui| {
-                field(ui, &mut self.connections.youtube_key, "Ключ YouTube Data API", true);
+                field(
+                    ui,
+                    &mut self.connections.youtube_key,
+                    "Ключ YouTube Data API",
+                    true,
+                );
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!self.connections.youtube_key.trim().is_empty(), Button::new("Сохранить ключ")).clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.connections.youtube_key.trim().is_empty(),
+                            Button::new("Сохранить ключ"),
+                        )
+                        .clicked()
+                    {
                         let key = std::mem::take(&mut self.connections.youtube_key);
                         self.save_youtube_key(&key);
                     }
-                    if self.connections.youtube_saved && ui.button("Удалить ключ").clicked() {
+                    if self.connections.youtube_saved && ui.button("Удалить ключ").clicked()
+                    {
                         self.save_youtube_key("");
                     }
                 });
             });
         });
+    }
+
+    fn local_music_card(&mut self, ui: &mut Ui) {
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
             section_label(ui, "Встроенная музыка", "Добавьте свои аудиофайлы в папку. Воспроизведение управляется из «Орнита», без браузера.");
