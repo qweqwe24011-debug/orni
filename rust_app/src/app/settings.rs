@@ -36,6 +36,9 @@ pub(super) struct Connections {
     registration: Registration,
     labels: BTreeMap<Provider, String>,
     registered: BTreeMap<Provider, bool>,
+    github_profile: Option<String>,
+    github_input: String,
+    pub(super) saving_github: bool,
     youtube_key: String,
     youtube_saved: bool,
     vk_callback: String,
@@ -53,6 +56,9 @@ impl Default for Connections {
             registration: Registration::default(),
             labels: BTreeMap::new(),
             registered: BTreeMap::new(),
+            github_profile: None,
+            github_input: String::new(),
+            saving_github: false,
             youtube_key: String::new(),
             youtube_saved: false,
             vk_callback: String::new(),
@@ -69,6 +75,7 @@ impl Connections {
     pub(super) fn refresh(&mut self, accounts: &Accounts) -> anyhow::Result<()> {
         self.labels = accounts.labels()?;
         self.registered = accounts.registrations()?;
+        self.github_profile = accounts.github_profile()?;
         self.youtube_saved = accounts.youtube_key_present()?;
         Ok(())
     }
@@ -348,7 +355,7 @@ impl App {
     fn connections_page(&mut self, ui: &mut Ui) {
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            section_label(ui, "Аккаунты", "Настройте регистрацию приложения один раз. При следующих входах достаточно подтвердить доступ на сайте сервиса.");
+            section_label(ui, "Аккаунты", "Выберите сервис и войдите на его официальной странице.");
             let pending = self.connections.running.is_some() || self.connections.vk.is_some();
             let previous = self.connections.provider;
             ui.add_enabled_ui(!pending, |ui| {
@@ -361,6 +368,9 @@ impl App {
             let provider = self.connections.provider;
             if previous != provider {
                 self.connections.registration = Registration::default();
+            }
+            if provider == Provider::Github && !pending {
+                self.github_public_profile(ui);
             }
             if let Some(name) = self.connections.labels.get(&provider) {
                 ui.label(regular(format!("Подключён: {name}"), 12.0, TEXT));
@@ -396,22 +406,24 @@ impl App {
             } else if self.connections.running.is_none() {
                 if let Some(&has_secret) = self.connections.registered.get(&provider) {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(!provider.needs_secret() || has_secret, Button::new("Войти в браузере")).clicked() {
+                        let browser = !provider.needs_secret() || has_secret;
+                        if browser && ui.button("Войти").clicked() {
                             match self.client.tools.accounts.registration(provider) {
                                 Ok(registration) => self.connect_account(provider, registration),
                                 Err(error) => self.notice(error),
                             }
                         }
-                        if provider.device_page().is_some()
-                            && ui.add_enabled(provider.device_code_available(has_secret), Button::new("Войти по коду")).clicked()
+                        if provider.device_code_available(has_secret)
+                            && ui.button(if browser { "Войти по коду" } else { "Войти" }).clicked()
                         {
                             self.connect_account_by_code(provider);
                         }
                     });
+                } else {
+                    ui.label(regular("Вход в аккаунт пока не настроен в этой сборке.", 12.0, MUTED));
                 }
-                egui::CollapsingHeader::new("Разовая настройка OAuth")
-                    .id_salt(provider.name())
-                    .default_open(!self.connections.registered.contains_key(&provider))
+                egui::CollapsingHeader::new("Для разработчика")
+                    .id_salt(("oauth-registration", provider.name()))
                     .show(ui, |ui| {
                         ui.hyperlink_to("Кабинет разработчика ↗", provider.developer_url());
                         ui.label(regular(format!("Callback для входа в браузере: {}", provider.redirect()), 11.0, MUTED));
@@ -451,15 +463,17 @@ impl App {
         card(SURFACE, 10, 11).show(ui, |ui| {
             ui.set_width(ui.available_width());
             section_label(ui, "Поиск YouTube", "Использует YouTube Data API v3: подключённый Google или отдельный API-ключ. Результаты со ссылками появляются в чате.");
-            field(ui, &mut self.connections.youtube_key, "Ключ YouTube Data API", true);
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!self.connections.youtube_key.trim().is_empty(), Button::new("Сохранить ключ")).clicked() {
-                    let key = std::mem::take(&mut self.connections.youtube_key);
-                    self.save_youtube_key(&key);
-                }
-                if self.connections.youtube_saved && ui.button("Удалить ключ").clicked() {
-                    self.save_youtube_key("");
-                }
+            egui::CollapsingHeader::new("Настройка API для разработчика").show(ui, |ui| {
+                field(ui, &mut self.connections.youtube_key, "Ключ YouTube Data API", true);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!self.connections.youtube_key.trim().is_empty(), Button::new("Сохранить ключ")).clicked() {
+                        let key = std::mem::take(&mut self.connections.youtube_key);
+                        self.save_youtube_key(&key);
+                    }
+                    if self.connections.youtube_saved && ui.button("Удалить ключ").clicked() {
+                        self.save_youtube_key("");
+                    }
+                });
             });
         });
         card(SURFACE, 10, 11).show(ui, |ui| {
@@ -480,6 +494,53 @@ impl App {
                 }
             });
         });
+    }
+
+    fn github_public_profile(&mut self, ui: &mut Ui) {
+        ui.label(regular(
+            "Для открытых репозиториев и задач вход не нужен.",
+            12.0,
+            MUTED,
+        ));
+        if let Some(login) = &self.connections.github_profile {
+            ui.label(regular(
+                format!("Сохранён публичный профиль @{login}"),
+                12.0,
+                TEXT,
+            ));
+        }
+        ui.add_enabled_ui(!self.connections.saving_github, |ui| {
+            field(
+                ui,
+                &mut self.connections.github_input,
+                "Ник или ссылка на профиль GitHub",
+                false,
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.connections.github_input.trim().is_empty(),
+                        Button::new("Запомнить профиль"),
+                    )
+                    .clicked()
+                {
+                    let input = std::mem::take(&mut self.connections.github_input);
+                    self.save_github_profile(input);
+                }
+                if self.connections.github_profile.is_some()
+                    && ui.button("Забыть профиль").clicked()
+                {
+                    match self.client.tools.accounts.remove_github_profile() {
+                        Ok(()) => {
+                            self.notice = "Публичный профиль удалён из «Орнита»".into();
+                            self.refresh_accounts();
+                        }
+                        Err(error) => self.notice(error),
+                    }
+                }
+            });
+        });
+        rule(ui);
     }
 
     fn save_youtube_key(&mut self, key: &str) {

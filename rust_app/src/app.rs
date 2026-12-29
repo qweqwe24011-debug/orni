@@ -38,6 +38,7 @@ enum Event {
     TvPaired(anyhow::Result<()>),
     AccountDone(anyhow::Result<()>),
     AccountCode(DevicePrompt),
+    GithubProfileSaved(anyhow::Result<String>),
     VkReady(anyhow::Result<Pending>),
     MusicResult(String),
 }
@@ -264,6 +265,18 @@ impl App {
         if let Err(error) = self.connections.refresh(&self.client.tools.accounts) {
             self.notice(error);
         }
+    }
+
+    fn save_github_profile(&mut self, input: String) {
+        self.connections.saving_github = true;
+        self.notice = "Проверяю профиль GitHub…".into();
+        let accounts = self.client.tools.accounts.clone();
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            events.send(Event::GithubProfileSaved(
+                accounts.save_github_profile(&input).await,
+            ));
+        });
     }
 
     fn music_control(&self, action: &'static str, track: String) {
@@ -563,6 +576,16 @@ impl App {
                         .is_some_and(|stop| !stop.is_cancelled())
                     {
                         self.connections.device = Some(prompt);
+                    }
+                }
+                Event::GithubProfileSaved(result) => {
+                    self.connections.saving_github = false;
+                    match result {
+                        Ok(login) => {
+                            self.notice = format!("Публичный профиль @{login} запомнен");
+                            self.refresh_accounts();
+                        }
+                        Err(error) => self.notice(error),
                     }
                 }
                 Event::VkReady(result) => {

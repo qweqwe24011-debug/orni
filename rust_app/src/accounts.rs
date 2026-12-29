@@ -136,6 +136,7 @@ struct Vault {
     youtube_key: String,
     accounts: BTreeMap<Provider, Linked>,
     registrations: BTreeMap<Provider, Registration>,
+    github_profile: Option<String>,
 }
 
 #[derive(Clone)]
@@ -235,6 +236,9 @@ impl Accounts {
                 .into_iter()
                 .map(|(provider, registration)| (provider, !registration.client_secret.is_empty())),
         );
+        if bundled_registration(Provider::Github).is_some() {
+            configured.entry(Provider::Github).or_insert(false);
+        }
         Ok(configured)
     }
 
@@ -249,6 +253,7 @@ impl Accounts {
                     .remove(&provider)
                     .map(|linked| linked.registration)
             })
+            .or_else(|| bundled_registration(provider))
             .with_context(|| format!("Сначала настройте приложение для {}", provider.name()))
     }
 
@@ -291,6 +296,31 @@ impl Accounts {
                     .entry(provider)
                     .or_insert(linked.registration);
             }
+            Ok(())
+        })
+    }
+
+    pub fn github_profile(&self) -> Result<Option<String>> {
+        Ok(self.vault()?.github_profile)
+    }
+
+    pub async fn save_github_profile(&self, input: &str) -> Result<String> {
+        let login = github_login(input)?;
+        let profile: Value = self
+            .request(github_api(&self.http, &format!("users/{login}")))
+            .await
+            .context("GitHub не подтвердил публичный профиль. Проверьте ник или ссылку")?;
+        let login = github_login(profile["login"].as_str().context("GitHub не вернул ник")?)?;
+        self.update(|vault| {
+            vault.github_profile = Some(login.clone());
+            Ok(())
+        })?;
+        Ok(login)
+    }
+
+    pub fn remove_github_profile(&self) -> Result<()> {
+        self.update(|vault| {
+            vault.github_profile = None;
             Ok(())
         })
     }
@@ -709,31 +739,32 @@ impl Accounts {
 
     async fn github(&self, args: &str) -> Result<(String, Value)> {
         let args: GithubQuery = decode(args)?;
-        let token = self.token(Provider::Github).await?;
         let rows: Vec<Value> = match args.action {
             GithubAction::Repositories => {
-                self.request(
+                let vault = self.vault()?;
+                let request = if let Some(owner) = args.owner {
+                    self.github_public_repos(&owner)?
+                } else if let Some(owner) = vault.github_profile {
+                    self.github_public_repos(&owner)?
+                } else if vault.accounts.contains_key(&Provider::Github) {
                     github_api(&self.http, "user/repos")
-                        .bearer_auth(&token)
-                        .query(&[
-                            ("visibility", "public"),
-                            ("affiliation", "owner"),
-                            ("sort", "updated"),
-                            ("per_page", "10"),
-                        ]),
-                )
-                .await?
+                        .bearer_auth(self.token(Provider::Github).await?)
+                        .query(&[("visibility", "public"), ("affiliation", "owner")])
+                } else {
+                    bail!(
+                        "Укажите ник или ссылку на профиль GitHub. Его можно запомнить в Настройки → Подключения → GitHub"
+                    );
+                };
+                self.request(request.query(&[("sort", "updated"), ("per_page", "10")]))
+                    .await?
             }
             GithubAction::Issues => {
                 let repo = args
                     .repository
-                    .context("Укажите репозиторий в формате владелец/имя")?;
-                ensure!(
-                    valid_repo(&repo),
-                    "Укажите репозиторий в формате владелец/имя"
-                );
+                    .context("Укажите ссылку на репозиторий или его имя в формате владелец/имя")?;
+                let repo = github_repo(&repo)?;
                 let entry: Value = self
-                    .request(github_api(&self.http, &format!("repos/{repo}")).bearer_auth(&token))
+                    .request(github_api(&self.http, &format!("repos/{repo}")))
                     .await?;
                 ensure!(
                     entry["private"] == false,
@@ -741,7 +772,6 @@ impl Accounts {
                 );
                 self.request(
                     github_api(&self.http, &format!("repos/{repo}/issues"))
-                        .bearer_auth(&token)
                         .query(&[("state", "open"), ("per_page", "15")]),
                 )
                 .await?
@@ -769,6 +799,11 @@ impl Accounts {
             json!({"links":links}),
         ))
     }
+
+    fn github_public_repos(&self, owner: &str) -> Result<RequestBuilder> {
+        let owner = github_login(owner)?;
+        Ok(github_api(&self.http, &format!("users/{owner}/repos")).query(&[("type", "owner")]))
+    }
 }
 
 pub fn schemas() -> [Value; 3] {
@@ -787,8 +822,10 @@ pub fn schemas() -> [Value; 3] {
         ),
         schema(
             "github_read",
-            "Работать с подключённым GitHub в режиме чтения: список своих публичных репозиториев или задачи публичного репозитория. Содержимое задач не считывается.",
-            json!({"action":{"type":"string","enum":["repositories","issues"]},"repository":{"type":"string","description":"владелец/имя для issues"}}),
+            "Посмотреть публичные репозитории или открытые задачи на GitHub. Для публичных данных вход не нужен. Для repositories укажи ник или ссылку на профиль; если пользователь просит о своих репозиториях, используй сохранённый профиль.",
+            json!({"action":{"type":"string","enum":["repositories","issues"]},
+                "owner":{"type":"string","description":"Ник или ссылка на публичный профиль для repositories"},
+                "repository":{"type":"string","description":"Ссылка на GitHub-репозиторий или владелец/имя для issues"}}),
             &["action"],
         ),
     ]
@@ -811,6 +848,17 @@ fn validate_registration(mut registration: Registration) -> Result<Registration>
         "Проверьте Client Secret"
     );
     Ok(registration)
+}
+
+fn bundled_registration(provider: Provider) -> Option<Registration> {
+    if provider != Provider::Github {
+        return None;
+    }
+    validate_registration(Registration {
+        client_id: option_env!("ORNIT_GITHUB_CLIENT_ID")?.to_owned(),
+        client_secret: String::new(),
+    })
+    .ok()
 }
 
 fn prepare(provider: Provider, registration: Registration) -> Result<(Pending, Url)> {
@@ -1011,18 +1059,46 @@ fn github_api(http: &reqwest::Client, path: &str) -> RequestBuilder {
         .header("X-GitHub-Api-Version", "2022-11-28")
 }
 
-fn valid_repo(repo: &str) -> bool {
-    repo.split_once('/').is_some_and(|(owner, name)| {
-        [owner, name].into_iter().all(|value| {
-            value != "."
-                && value != ".."
-                && !value.is_empty()
-                && value.len() <= 100
-                && value
+fn github_login(input: &str) -> Result<String> {
+    let input = input.trim();
+    let login = input
+        .strip_prefix("https://github.com/")
+        .map(|path| path.trim_end_matches('/'))
+        .unwrap_or_else(|| input.trim_start_matches('@'));
+    ensure!(
+        (1..=39).contains(&login.len())
+            && !login.starts_with('-')
+            && !login.ends_with('-')
+            && !login.contains("--")
+            && login
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "Укажите ник или ссылку на профиль GitHub"
+    );
+    Ok(login.to_owned())
+}
+
+fn github_repo(input: &str) -> Result<String> {
+    let input = input.trim();
+    let path = input
+        .strip_prefix("https://github.com/")
+        .unwrap_or(input)
+        .trim_end_matches('/');
+    ensure!(
+        path.split_once('/').is_some_and(|(owner, name)| {
+            github_login(owner).is_ok()
+                && !owner.starts_with('@')
+                && name != "."
+                && name != ".."
+                && !name.is_empty()
+                && name.len() <= 100
+                && name
                     .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        })
-    })
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        }),
+        "Укажите ссылку на репозиторий GitHub или его имя в формате владелец/имя"
+    );
+    Ok(path.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -1060,6 +1136,7 @@ enum GithubAction {
 struct GithubQuery {
     action: GithubAction,
     repository: Option<String>,
+    owner: Option<String>,
 }
 
 #[cfg(test)]
@@ -1165,6 +1242,50 @@ mod tests {
         assert!(!Provider::Yandex.device_code_available(false));
         assert!(valid_user_code("ABCD-EF01"));
         assert!(!valid_user_code("code\nanother"));
+    }
+
+    #[test]
+    fn accepts_github_nicknames_and_public_urls() {
+        assert_eq!(github_login("@newfpv").unwrap(), "newfpv");
+        assert_eq!(
+            github_login(" https://github.com/newfpv/ ").unwrap(),
+            "newfpv"
+        );
+        assert_eq!(
+            github_repo("https://github.com/newfpv/YaJarvis").unwrap(),
+            "newfpv/YaJarvis"
+        );
+        assert!(github_login("https://github.com.attacker.invalid/newfpv").is_err());
+        assert!(github_login("https://github.com/newfpv/YaJarvis").is_err());
+        assert!(github_repo("newfpv/../user").is_err());
+        assert!(github_repo("https://github.com/newfpv/YaJarvis?key=value").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires access to the public GitHub REST API"]
+    async fn reads_public_github_without_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::new(dir.path()).unwrap();
+        let login = accounts
+            .save_github_profile("https://github.com/newfpv")
+            .await
+            .unwrap();
+        assert_eq!(login.to_lowercase(), "newfpv");
+        let (_, repos) = accounts
+            .execute("github_read", r#"{"action":"repositories"}"#, true)
+            .await
+            .unwrap();
+        assert!(!repos["links"].as_array().unwrap().is_empty());
+        let (_, issues) = accounts
+            .execute(
+                "github_read",
+                r#"{"action":"issues","repository":"https://github.com/newfpv/YaJarvis"}"#,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(issues["links"].is_array());
+        assert!(accounts.labels().unwrap().is_empty());
     }
 
     #[test]
